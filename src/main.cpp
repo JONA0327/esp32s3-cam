@@ -127,7 +127,7 @@ void uploadTask(void *) {
 }
 
 // ponytail: compara contra la foto anterior; una persona totalmente quieta deja de contar (la cubre HANG_MS)
-const size_t W8 = 80 * 60 * 2;  // 640x480 reducido 8 veces, RGB565
+const size_t W8 = 40 * 30 * 2;  // 320x240 reducido 8 veces, RGB565
 uint8_t cur[W8], prev[W8];
 bool havePrev = false;
 
@@ -147,55 +147,82 @@ struct Frame { uint8_t *buf; size_t len; uint32_t ms; };
 Frame ring[PRE];
 int head = 0;
 
-// ---- Envio en lotes: la captura no espera la respuesta del servidor ----
-// Cada foto va como [largo u32][ms u32][jpeg]; un lote = varias fotos en un solo POST /frames
+// ---- Envio sin esperar: la tarea de red manda lo acumulado apenas termina el envio anterior ----
+// Cada foto va como [largo u32][ms u32][jpeg]; si la red es lenta el lote crece solo, si es rapida va de a 1-2 fotos.
 const size_t BATCH_CAP = 160000;
-const int BATCH_N = 6;
-const uint32_t BATCH_MS = 400;
-struct Batch { uint8_t *buf; size_t len; int n; uint32_t t0; };
-Batch batch = {};
-QueueHandle_t batchQ;
+struct Batch { uint8_t *buf; size_t len; int n; };
+Batch pending = {};
+SemaphoreHandle_t mux;
 uint32_t dropped = 0;
-
-void flushBatch() {
-  if (!batch.buf) return;
-  if (xQueueSend(batchQ, &batch, 0) != pdTRUE) {  // la red no alcanza: se pierde el lote
-    free(batch.buf);
-    dropped++;
-  }
-  batch = {};
-}
 
 void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
   if (len + 8 > BATCH_CAP) return;
-  if (batch.buf && batch.len + 8 + len > BATCH_CAP) flushBatch();
-  if (!batch.buf) {
-    batch.buf = (uint8_t *)ps_malloc(BATCH_CAP);
-    if (!batch.buf) return;
-    batch.t0 = millis();
+  xSemaphoreTake(mux, portMAX_DELAY);
+  if (pending.buf && pending.len + 8 + len > BATCH_CAP) {  // la red no alcanza: se tira lo viejo
+    free(pending.buf);
+    pending = {};
+    dropped++;
   }
-  uint32_t l = len;
-  memcpy(batch.buf + batch.len, &l, 4);
-  memcpy(batch.buf + batch.len + 4, &ms, 4);
-  memcpy(batch.buf + batch.len + 8, jpg, len);
-  batch.len += 8 + len;
-  if (++batch.n >= BATCH_N || millis() - batch.t0 >= BATCH_MS) flushBatch();
+  if (!pending.buf) {
+    pending.buf = (uint8_t *)ps_malloc(BATCH_CAP);
+    pending.len = pending.n = 0;
+  }
+  if (pending.buf) {
+    uint32_t l = len;
+    memcpy(pending.buf + pending.len, &l, 4);
+    memcpy(pending.buf + pending.len + 4, &ms, 4);
+    memcpy(pending.buf + pending.len + 8, jpg, len);
+    pending.len += 8 + len;
+    pending.n++;
+  }
+  xSemaphoreGive(mux);
+}
+
+uint32_t sendMs = 0, sendN = 0, sendFrames = 0;  // para el diagnostico
+
+// Peticion HTTP a mano: HTTPClient manda el cuerpo en trozos de 1.4 KB y por TLS eso va muy lento.
+int postBatch(WiFiClientSecure &sc, const Batch &b) {
+  String host = String(SERVER_URL).substring(8);  // quita "https://"
+  if (!sc.connected()) {
+    sc.stop();
+    if (!sc.connect(host.c_str(), 443)) return -1;
+    sc.setNoDelay(true);
+  }
+  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
+            host.c_str(), CAM_TOKEN, (unsigned)b.len);
+  if (sc.write(b.buf, b.len) != b.len) {
+    sc.stop();
+    return -2;
+  }
+  uint32_t t = millis();
+  while (!sc.available() && sc.connected() && millis() - t < 8000) delay(1);
+  String status = sc.readStringUntil('\n');  // "HTTP/1.1 200 OK"
+  int code = status.substring(9, 12).toInt();
+  while (sc.available()) {  // salta cabeceras (la respuesta no trae cuerpo)
+    if (sc.readStringUntil('\n').length() <= 1) break;
+  }
+  if (code == 0) sc.stop();
+  return code;
 }
 
 void sendTask(void *) {
   WiFiClientSecure sc;
   sc.setInsecure();
-  HTTPClient hs;
-  hs.setReuse(true);
-  Batch b;
   for (;;) {
-    xQueueReceive(batchQ, &b, portMAX_DELAY);
-    hs.begin(sc, String(SERVER_URL) + "/frames");
-    hs.addHeader("Content-Type", "application/octet-stream");
-    hs.addHeader("X-Token", CAM_TOKEN);
-    int code = hs.POST(b.buf, b.len);
-    hs.end();
+    xSemaphoreTake(mux, portMAX_DELAY);
+    Batch b = pending;
+    pending = {};
+    xSemaphoreGive(mux);
+    if (!b.buf) {
+      delay(5);
+      continue;
+    }
+    uint32_t t = millis();
+    int code = postBatch(sc, b);
     free(b.buf);
+    sendMs += millis() - t;
+    sendN++;
+    sendFrames += b.n;
     if (code != 200) {
       Serial.printf("Fallo al enviar: %d\n", code);
       delay(1000);
@@ -249,7 +276,7 @@ void setup() {
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size = FRAMESIZE_VGA;  // 640x480
+  cfg.frame_size = FRAMESIZE_QVGA; // 320x240
   cfg.jpeg_quality = 12;           // menor = mejor calidad
   cfg.fb_count = 2;
   cfg.fb_location = CAMERA_FB_IN_PSRAM;
@@ -268,9 +295,11 @@ void setup() {
   if (sdOk) SD_MMC.mkdir("/rec");
   else Serial.println("SD no encontrada: se graban solo los eventos en el servidor");
 
+  WiFi.setSleep(false);  // sin ahorro de energia: mas velocidad y menos retardo
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
   configTime(0, 0, "pool.ntp.org");
-  batchQ = xQueueCreate(3, sizeof(Batch));
+  mux = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(uploadTask, "upload", 16384, nullptr, 1, nullptr, 0);
 }
@@ -303,7 +332,6 @@ void loop() {
     }
     enqueue(fb->buf, fb->len, start);
   } else {
-    flushBatch();  // manda lo que quede del evento
     remember(fb, start);
   }
   active = nowActive;
@@ -313,7 +341,9 @@ void loop() {
   statN++;
   statSend += millis() - start;
   if (millis() - statT > 5000) {
-    Serial.printf("[fps %.1f, %lu ms por ciclo, lotes perdidos %lu]\n", statN * 1000.0f / (millis() - statT), statSend / statN, dropped);
+    Serial.printf("[señal %d dBm | captura %.1f fps | envio: %lu ms por POST, %.1f fotos por POST | lotes perdidos %lu]\n",
+                  WiFi.RSSI(), statN * 1000.0f / (millis() - statT), sendN ? sendMs / sendN : 0, sendN ? (float)sendFrames / sendN : 0, dropped);
+    sendMs = sendN = sendFrames = 0;
     statT = millis(); statN = statSend = 0;
   }
   uint32_t spent = millis() - start;

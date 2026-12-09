@@ -174,9 +174,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not todo:
                         continue
                     seen = todo[-1][0]
-                    for _, ms, jpg in todo:  # reparte el lote al ritmo real de la camara
+                    for _, ms, jpg in todo:  # lote en rafaga: a doble velocidad para no acumular retraso
                         if prev_ms is not None:
-                            time.sleep(min(max((ms - prev_ms) / 1000, 0), 0.2))
+                            time.sleep(min(max((ms - prev_ms) / 2000, 0), 0.05))
                         prev_ms = ms
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
             except OSError:
