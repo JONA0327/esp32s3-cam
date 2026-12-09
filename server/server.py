@@ -12,6 +12,8 @@ POST /frames         la camara envia un lote de fotos
 POST /delete?name=<video>.mp4   borra un video
 POST /request?name=<nombre del evento sin .mp4>   pide la grabacion completa de ese evento
 GET  /alerts, /alerts/<id>.jpg   avisos de lo detectado (personas, vehiculos, animales)
+POST /alerts/delete?id=<id>, /alerts/clear   quita una alerta o todas
+GET  /status         {"recording": true} mientras se graba un evento
 GET  /want, POST /upload?name=...    los usa la camara
 Todo pide el token: cabecera X-Token o ?token=
 """
@@ -23,7 +25,7 @@ from urllib.parse import parse_qs, urlparse
 
 TOKEN = os.environ.get("CAM_TOKEN", "")
 DIR = Path(__file__).parent / "videos"
-SEGMENT = int(os.environ.get("SEGMENT", 300))  # segundos por video
+SEGMENT = int(os.environ.get("SEGMENT", 120))  # segundos maximos por video: un evento largo aparece por partes
 LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.4))  # retraso del video en vivo a cambio de que se vea parejo
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados (288 x 5 min = 24 h)
 
@@ -39,7 +41,7 @@ latest = None
 ALERTS = Path(__file__).parent / "alerts"
 alerts = collections.deque(maxlen=50)  # {id, t, text}, de la mas vieja a la mas nueva
 seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
-GAP = 10  # segundos sin fotos = termino el evento
+GAP = 6  # segundos sin fotos = termino el evento
 
 
 def to_mp4(path, fps):
@@ -47,7 +49,7 @@ def to_mp4(path, fps):
         return  # se queda el .mjpeg
     out = path.with_suffix(".mp4")
     r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg", "-framerate", f"{fps:.2f}",
-                        "-i", str(path), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-i", str(path), "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart", str(out)])
     if r.returncode == 0:
         path.unlink()
@@ -173,6 +175,15 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/delete" and VIDEO.fullmatch(name):
             (DIR / name).unlink(missing_ok=True)
             return self.reply(200)
+        if url.path == "/alerts/delete" or url.path == "/alerts/clear":
+            ident = parse_qs(url.query).get("id", [""])[0]
+            with lock:
+                gone = [a for a in alerts if url.path == "/alerts/clear" or str(a["id"]) == ident]
+                for a in gone:
+                    alerts.remove(a)
+            for a in gone:
+                (ALERTS / f"{a['id']}.jpg").unlink(missing_ok=True)
+            return self.reply(200)
         if url.path == "/request" and NAME_REQ.fullmatch(name):
             with lock:
                 if name not in wanted:
@@ -231,6 +242,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if path == "/live.jpg" and latest:
             return self.reply(200, latest, "image/jpeg")
+        if path == "/status":  # la pagina avisa si hay un evento grabandose
+            with lock:
+                rec = bool(seg and time.time() - seg[1] < GAP)
+            return self.reply(200, json.dumps({"recording": rec}).encode(), "application/json")
         if path == "/alerts":
             with lock:
                 body = json.dumps(list(alerts)[::-1]).encode()  # la mas nueva primero

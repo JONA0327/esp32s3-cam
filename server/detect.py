@@ -2,14 +2,16 @@
 
 Es opcional: sin `pip install ultralytics` el servidor funciona igual, solo que sin deteccion.
 Variables: DETECT_MODEL (yolov8n.pt), DETECT_CONF (0.5),
-DETECT_EVERY (1 s entre fotos analizadas), ALERT_COOLDOWN (60 s por categoria).
+DETECT_EVERY (1 s entre fotos analizadas), ALERT_COOLDOWN (15 s por categoria),
+DETECT_REAPPEAR (10 s: si algo desaparece y vuelve a salir despues de esto, se avisa otra vez).
 """
 import io, os, queue, threading, time
 
 MODEL = os.environ.get("DETECT_MODEL", "yolov8n.pt")  # se descarga solo la primera vez (~6 MB)
 CONF = float(os.environ.get("DETECT_CONF", 0.5))
 EVERY = float(os.environ.get("DETECT_EVERY", 1.0))
-COOLDOWN = float(os.environ.get("ALERT_COOLDOWN", 60))
+COOLDOWN = float(os.environ.get("ALERT_COOLDOWN", 15))
+REAPPEAR = float(os.environ.get("DETECT_REAPPEAR", 10))
 
 # nombre del modelo -> (en español, letra de categoria: p persona, v vehiculo, a animal)
 CLASSES = {
@@ -25,7 +27,7 @@ _q = queue.Queue(maxsize=1)
 _enabled = False
 _last_submit = 0.0
 _found = {}   # evento -> letras de categoria detectadas
-_seen = {}    # evento -> nombres ya avisados
+_seen = {}    # evento -> {nombre: ultima vez que se vio}
 _alerted = {}  # letra -> hora del ultimo aviso
 
 
@@ -63,12 +65,12 @@ def analyze(model, jpg, event):
             best[name] = max(best.get(name, 0), float(box.conf))
     if not best:
         return
-    seen = _seen.setdefault(event, set())
+    seen = _seen.setdefault(event, {})
     for name in best:
         _found.setdefault(event, set()).add(CLASSES[name][1])
     now = time.time()
-    new = [n for n in best if n not in seen and now - _alerted.get(CLASSES[n][1], 0) >= COOLDOWN]
-    seen.update(best)
+    new = [n for n in best if now - seen.get(n, -1e9) > REAPPEAR and now - _alerted.get(CLASSES[n][1], -1e9) >= COOLDOWN]
+    seen.update({n: now for n in best})
     if not new:
         return
     for n in new:

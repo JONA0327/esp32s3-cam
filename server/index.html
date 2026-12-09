@@ -12,9 +12,10 @@
 </style>
 <h2>En vivo</h2>
 <img id="live" alt="Esperando fotos de la camara...">
-<h2>Alertas</h2>
+<h2>Alertas <button id="clear">Quitar todas</button></h2>
 <ul id="alerts" style="padding:0"></ul>
 <h2>Grabaciones</h2>
+<p id="rec" style="color:#f55;margin:0" hidden>● Grabando evento...</p>
 <p id="msg"></p>
 <ul id="list" style="padding:0"></ul>
 <video id="player" controls hidden></video>
@@ -56,12 +57,36 @@ async function loadAlerts() {
     const img = document.createElement("img");
     img.src = "/alerts/" + a.id + ".jpg?" + q;
     img.style.cssText = "width:120px;vertical-align:middle;margin-right:8px";
-    li.append(img, a.text + " · " + new Date(a.t * 1000).toLocaleString());
+    const quitar = document.createElement("button");
+    quitar.textContent = "Quitar";
+    quitar.onclick = async () => {
+      await fetch("/alerts/delete?id=" + a.id + "&" + q, { method: "POST" });
+      shown = "";
+      loadAlerts();
+    };
+    li.append(img, a.text + " · " + new Date(a.t * 1000).toLocaleString() + " ", quitar);
     return li;
   }));
 }
+$("clear").onclick = async () => {
+  if (!confirm("¿Quitar todas las alertas?")) return;
+  await fetch("/alerts/clear?" + q, { method: "POST" });
+  shown = "";
+  loadAlerts();
+};
 loadAlerts();
 setInterval(loadAlerts, 3000);
+
+// Aviso de evento en curso; al terminar, refresca la lista cuando ya esta convertido
+let wasRec = false;
+setInterval(async () => {
+  const r = await fetch("/status?" + q);
+  if (!r.ok) return;
+  const rec = (await r.json()).recording;
+  $("rec").hidden = !rec;
+  if (wasRec && !rec) [2000, 5000, 10000].forEach(t => setTimeout(load, t));
+  wasRec = rec;
+}, 2000);
 
 async function load() {
   const r = await fetch("/videos?" + q);
@@ -101,5 +126,5 @@ async function load() {
   }
 }
 load();
-setInterval(load, 15000);
+setInterval(load, 5000);
 </script>
