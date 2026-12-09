@@ -1,0 +1,162 @@
+"""Recibe fotos de la camara, guarda videos y los entrega a la app.
+
+Uso:  CAM_TOKEN=un-secreto-largo python3 server.py   (ffmpeg instalado para generar mp4)
+
+POST /frame          la camara envia un JPEG
+GET  /live.jpg       ultima foto
+GET  /videos         lista de videos (JSON); "full-*" = grabacion completa traida de la SD
+GET  /videos/<name>  descarga un video
+POST /request?name=AAAAMMDD-HHMMSS   pide la grabacion completa de ese momento (hora UTC del evento)
+GET  /want, POST /upload?name=...    los usa la camara
+Todo pide el token: cabecera X-Token o ?token=
+"""
+import hmac, json, os, re, shutil, subprocess, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+TOKEN = os.environ.get("CAM_TOKEN", "")
+DIR = Path(__file__).parent / "videos"
+SEGMENT = int(os.environ.get("SEGMENT", 300))  # segundos por video
+KEEP = int(os.environ.get("KEEP", 288))        # videos guardados (288 x 5 min = 24 h)
+
+lock = threading.Lock()
+wanted = []
+NAME = re.compile(r"\d{8}-\d{6}")
+latest = None
+seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
+GAP = 10  # segundos sin fotos = termino el evento
+
+
+def to_mp4(path, fps):
+    if not shutil.which("ffmpeg"):
+        return  # se queda el .mjpeg
+    out = path.with_suffix(".mp4")
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg", "-framerate", f"{fps:.2f}",
+                        "-i", str(path), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart", str(out)])
+    if r.returncode == 0:
+        path.unlink()
+
+
+def close_segment():
+    global seg
+    path, _, count, ms0, ms1, _ = seg
+    seg = None
+    fps = (count - 1) * 1000 / (ms1 - ms0) if ms1 > ms0 else 5
+    threading.Thread(target=to_mp4, args=(path, fps)).start()
+    for old in sorted(DIR.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
+        old.unlink(missing_ok=True)
+
+
+# ponytail: una sola camara; ms = reloj de la camara, da los fps reales aunque lleguen en rafaga
+def add_frame(jpg, ms):
+    global latest, seg
+    with lock:
+        now = time.time()
+        if seg and now - seg[5] >= SEGMENT:
+            close_segment()
+        if not seg:
+            seg = [DIR / (time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + ".mjpeg"), now, 0, ms, ms, now]
+        with open(seg[0], "ab") as f:
+            f.write(jpg)
+        seg[1], seg[2], seg[4], latest = now, seg[2] + 1, ms, jpg
+
+
+def watchdog():
+    while True:
+        time.sleep(3)
+        with lock:
+            if seg and time.time() - seg[1] > GAP:
+                close_segment()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def reply(self, code, body=b"", ctype="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self):
+        got = self.headers.get("X-Token") or parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        if hmac.compare_digest(got.encode(), TOKEN.encode()):
+            return True
+        self.close_connection = True
+        self.reply(401)
+        return False
+
+    def do_POST(self):
+        if not self.authorized():
+            return
+        size = int(self.headers.get("Content-Length") or 0)
+        url = urlparse(self.path)
+        name = parse_qs(url.query).get("name", [""])[0]
+        if url.path == "/frame" and 0 < size <= 1_000_000:
+            jpg = self.rfile.read(size)
+            if not jpg.startswith(b"\xff\xd8"):
+                return self.reply(400)
+            add_frame(jpg, int(self.headers.get("X-Ms") or 0))
+            return self.reply(200)
+        if url.path == "/request" and NAME.fullmatch(name):
+            with lock:
+                if name not in wanted:
+                    wanted.append(name)
+            return self.reply(200)
+        if url.path == "/upload" and NAME.fullmatch(name) and 0 < size <= 1 << 30:
+            part = DIR / f"full-{name}.part"
+            left = size
+            with open(part, "wb") as f:
+                while left:
+                    chunk = self.rfile.read(min(left, 1 << 16))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                part.unlink()
+                self.close_connection = True
+                return
+            final = part.with_suffix(".mjpeg")
+            part.replace(final)
+            fps = int(self.headers.get("X-Fps10") or 50) / 10
+            threading.Thread(target=to_mp4, args=(final, fps)).start()
+            return self.reply(200)
+        self.close_connection = True
+        self.reply(400)
+
+    def do_GET(self):
+        if not self.authorized():
+            return
+        path = urlparse(self.path).path
+        if path == "/live.jpg" and latest:
+            return self.reply(200, latest, "image/jpeg")
+        if path == "/want":
+            with lock:
+                name = wanted.pop(0) if wanted else ""
+            return self.reply(200, name.encode())
+        if path == "/videos":
+            names = sorted(p.name for p in DIR.glob("*.mp4"))
+            return self.reply(200, json.dumps(names).encode(), "application/json")
+        m = re.fullmatch(r"/videos/((?:full-)?\d{8}-\d{6}\.mp4)", path)
+        if m and (DIR / m[1]).is_file():
+            # ponytail: sin Range; para adelantar video o iOS, servir la carpeta con Caddy/nginx
+            return self.reply(200, (DIR / m[1]).read_bytes(), "video/mp4")
+        self.reply(404)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+if __name__ == "__main__":
+    if len(TOKEN) < 12:
+        raise SystemExit("Define CAM_TOKEN con 12 caracteres o mas")
+    DIR.mkdir(exist_ok=True)
+    port = int(os.environ.get("PORT", 8000))
+    threading.Thread(target=watchdog, daemon=True).start()
+    print(f"Escuchando en el puerto {port}")
+    ThreadingHTTPServer(("", port), Handler).serve_forever()
