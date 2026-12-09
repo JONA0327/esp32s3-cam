@@ -12,6 +12,8 @@
 </style>
 <h2>En vivo</h2>
 <img id="live" alt="Esperando fotos de la camara...">
+<h2>Alertas</h2>
+<ul id="alerts" style="padding:0"></ul>
 <h2>Grabaciones</h2>
 <p id="msg"></p>
 <ul id="list" style="padding:0"></ul>
@@ -34,6 +36,33 @@ const when = n => {
   return new Date(Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6])).toLocaleString();
 };
 
+// Alertas de lo que detecta el servidor; el titulo avisa si llega una nueva
+const baseTitle = document.title;
+let lastAlert = 0, shown = "";
+window.onfocus = () => { document.title = baseTitle; };
+async function loadAlerts() {
+  const r = await fetch("/alerts?" + q);
+  if (!r.ok) return;
+  const list = await r.json();
+  const ids = list.map(a => a.id).join();
+  if (ids === shown) return;
+  shown = ids;
+  if (list.length && list[0].id > lastAlert) {
+    if (lastAlert) document.title = "🔔 " + baseTitle;
+    lastAlert = list[0].id;
+  }
+  $("alerts").replaceChildren(...list.map(a => {
+    const li = document.createElement("li");
+    const img = document.createElement("img");
+    img.src = "/alerts/" + a.id + ".jpg?" + q;
+    img.style.cssText = "width:120px;vertical-align:middle;margin-right:8px";
+    li.append(img, a.text + " · " + new Date(a.t * 1000).toLocaleString());
+    return li;
+  }));
+}
+loadAlerts();
+setInterval(loadAlerts, 3000);
+
 async function load() {
   const r = await fetch("/videos?" + q);
   if (r.status === 401) { localStorage.removeItem("token"); $("msg").textContent = "Token incorrecto, recarga la pagina."; return; }
@@ -42,7 +71,10 @@ async function load() {
   for (const n of names) {
     const full = n.startsWith("full-");
     const li = document.createElement("li");
-    li.textContent = (full ? "Completa: " : "Evento: ") + when(n);
+    const seen = (n.match(/_\d+_([pva]+)\.mp4/) || [])[1] || "";
+    const names = { p: "Persona", v: "Vehículo", a: "Animal" };
+    li.textContent = (full ? "Completa: " : "Evento: ") + when(n) +
+      (seen ? " — " + [...seen].map(c => names[c]).join(", ") : "");
     const play = document.createElement("button");
     play.textContent = "Ver";
     play.onclick = () => { $("player").hidden = false; $("player").src = "/videos/" + n + "?" + q; $("player").play(); };

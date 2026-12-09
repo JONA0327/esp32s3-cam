@@ -5,3 +5,5 @@
 .vscode/ipch
 include/secrets.h
 server/videos/
+server/alerts/
+*.pt
