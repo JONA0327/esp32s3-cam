@@ -14,7 +14,7 @@ POST /request?name=<nombre del evento sin .mp4>   pide la grabacion completa de 
 GET  /want, POST /upload?name=...    los usa la camara
 Todo pide el token: cabecera X-Token o ?token=
 """
-import collections, hmac, json, os, re, shutil, struct, subprocess, threading, time
+import collections, hmac, json, os, re, shutil, socket, struct, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlparse
 TOKEN = os.environ.get("CAM_TOKEN", "")
 DIR = Path(__file__).parent / "videos"
 SEGMENT = int(os.environ.get("SEGMENT", 300))  # segundos por video
+LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.4))  # retraso del video en vivo a cambio de que se vea parejo
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados (288 x 5 min = 24 h)
 
 lock = threading.Lock()
@@ -181,13 +182,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/live":  # video en vivo: cada foto se empuja apenas llega
             self.close_connection = True
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # sin juntar fotos en un paquete
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             with cond:
                 seen = frameno
-            prev_ms = None
+            offset = None  # hora del servidor - hora de la camara; ordena las fotos a su ritmo real
             try:
                 while True:
                     with cond:
@@ -196,10 +198,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not todo:
                         continue
                     seen = todo[-1][0]
-                    for _, ms, jpg in todo:  # lote en rafaga: a doble velocidad para no acumular retraso
-                        if prev_ms is not None:
-                            time.sleep(min(max((ms - prev_ms) / 2000, 0), 0.05))
-                        prev_ms = ms
+                    for _, ms, jpg in todo:
+                        now = time.time()
+                        if offset is None or not now - 0.5 < offset + ms / 1000 < now + LIVE_DELAY + 1:
+                            offset = now + LIVE_DELAY - ms / 1000  # primera foto, corte largo o nuevo evento
+                        time.sleep(max(0, offset + ms / 1000 - now))
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
             except OSError:
                 return
