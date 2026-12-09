@@ -6,34 +6,34 @@
 #include "img_converters.h"
 #include <SD_MMC.h>
 #include <time.h>
+#include <vector>
+#include <algorithm>
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, SERVER_URL, CAM_TOKEN
 
 const uint32_t FRAME_MS = 66;       // objetivo 15 fotos por segundo (si la red no alcanza, va mas lento)
 const uint32_t HANG_MS = 20000;     // sigue enviando tantos ms despues del ultimo movimiento
+const int UPLOAD_EVERY = 2;         // al servidor sube 1 de cada N fotos (la SD guarda todas); la red da ~60 KB/s
 const int PRE = 10;                 // fotos guardadas ANTES del movimiento (10 = 2 s)
 const int PIXEL_TH = 40;            // cuanto debe cambiar un pixel para contar
 const float MOTION_PCT = 2.0;       // % de pixeles cambiados que cuenta como movimiento
 
 // ponytail: setInsecure cifra pero no valida el certificado; incrustar la CA raiz de Let's Encrypt si hace falta
 
-// ---- Grabacion continua en la SD: /rec/AAAAMMDD-HHMMSS_<fps*10>.mjpeg (hora UTC) ----
+// ---- Grabacion continua en la SD: /rec/AAAAMMDD-HHMMSS.mjpeg (hora UTC) ----
+// Cada foto se guarda como [largo u32][ms u32][jpeg]; la hora de cada una = inicio del archivo + (ms - ms de la primera)
 const uint32_t SEGMENT_S = 300;  // segundos por archivo
 const float SD_FULL = 0.9;       // al pasar de este uso, borra los archivos mas viejos
+const int EV_PAD_PRE = 5;        // segundos extra antes del evento al pedir la grabacion completa
+const int EV_PAD_POST = 5;       // y despues
 bool sdOk = false;
 File rec;
 char recName[16];
 time_t recStart;
-uint32_t recFrames, recMs0, recMs1, lastFlush;
+uint32_t lastFlush;
 volatile bool rotateReq = false;
 
 void closeRec() {
-  if (!rec) return;
-  rec.close();
-  float fps = (recFrames > 1 && recMs1 > recMs0) ? (recFrames - 1) * 1000.0f / (recMs1 - recMs0) : 5;
-  char from[48], to[48];
-  snprintf(from, sizeof from, "/rec/%s.mjpeg", recName);
-  snprintf(to, sizeof to, "/rec/%s_%d.mjpeg", recName, (int)(fps * 10 + 0.5));
-  SD_MMC.rename(from, to);
+  if (rec) rec.close();
 }
 
 void freeSpace() {
@@ -69,65 +69,133 @@ void record(camera_fb_t *fb, uint32_t ms) {
     rec = SD_MMC.open(path, FILE_WRITE);
     if (!rec) return;
     recStart = now;
-    recFrames = 0;
-    recMs0 = ms;
   }
+  uint32_t hdr[2] = {(uint32_t)fb->len, ms};
+  rec.write((uint8_t *)hdr, 8);
   rec.write(fb->buf, fb->len);
-  recFrames++;
-  recMs1 = ms;
   if (ms - lastFlush > 1000) {
     rec.flush();
     lastFlush = ms;
   }
 }
 
-// archivo mas reciente cuyo inicio es <= want ("AAAAMMDD-HHMMSS")
-String findRec(const String &want) {
-  File dir = SD_MMC.open("/rec");
-  String best;
-  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-    String n = f.name();
-    if (n.substring(0, 15) <= want && n > best) best = n;
-  }
-  dir.close();
-  return best;
+time_t nameEpoch(const String &n) {  // "AAAAMMDD-HHMMSS..." (UTC) -> segundos
+  struct tm t = {};
+  sscanf(n.c_str(), "%4d%2d%2d-%2d%2d%2d", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour, &t.tm_min, &t.tm_sec);
+  t.tm_year -= 1900;
+  t.tm_mon -= 1;
+  return mktime(&t);  // TZ=UTC (ver setup)
 }
 
-// Corre aparte: pregunta al servidor si alguien pidio la grabacion completa y la sube desde la SD.
-// ponytail: si el pedido no existe en la SD (ya borrado) se ignora sin avisar a la app
+struct Range { String path; size_t off, len; };
+
+// Recorre solo las cabeceras del archivo y devuelve los bytes cuyas fotos caen entre from y to
+bool scanRange(const String &path, time_t from, time_t to, Range &r) {
+  time_t fileStart = nameEpoch(path.substring(path.lastIndexOf('/') + 1));
+  File f = SD_MMC.open(path);
+  if (!f) return false;
+  size_t pos = 0, size = f.size();
+  uint32_t ms0 = 0;
+  long first = -1, end = -1;
+  while (pos + 8 <= size) {
+    uint32_t h[2];
+    f.seek(pos);
+    if (f.read((uint8_t *)h, 8) != 8 || pos + 8 + h[0] > size) break;  // foto cortada por apagon
+    if (pos == 0) ms0 = h[1];
+    time_t t = fileStart + (int32_t)(h[1] - ms0) / 1000;
+    if (t > to) break;
+    if (t >= from) {
+      if (first < 0) first = pos;
+      end = pos + 8 + h[0];
+    }
+    pos += 8 + h[0];
+  }
+  f.close();
+  if (first < 0) return false;
+  r = {path, (size_t)first, (size_t)(end - first)};
+  return true;
+}
+
+int readCode(WiFiClientSecure &sc) {
+  uint32_t t = millis();
+  while (!sc.available() && sc.connected() && millis() - t < 8000) delay(1);
+  int code = sc.readStringUntil('\n').substring(9, 12).toInt();  // "HTTP/1.1 200 OK"
+  while (sc.available())  // salta cabeceras (la respuesta no trae cuerpo)
+    if (sc.readStringUntil('\n').length() <= 1) break;
+  if (code == 0) sc.stop();
+  return code;
+}
+
+// Corre aparte: pregunta al servidor si alguien pidio la grabacion completa de un evento
+// y sube desde la SD solo el tramo de ese evento.
+// ponytail: si el tramo ya no esta en la SD (borrado) se ignora sin avisar a la app
 void uploadTask(void *) {
   WiFiClientSecure secureUp;
   secureUp.setInsecure();
+  String host = String(SERVER_URL).substring(8);
   for (;;) {
     delay(5000);
     if (WiFi.status() != WL_CONNECTED || !sdOk) continue;
     HTTPClient h;
     h.begin(secureUp, String(SERVER_URL) + "/want");
     h.addHeader("X-Token", CAM_TOKEN);
-    String want = h.GET() == 200 ? h.getString() : "";
+    String want = h.GET() == 200 ? h.getString() : "";  // "AAAAMMDD-HHMMSS_<segundos>"
     h.end();
-    if (want.length() != 15) continue;
+    if (want.length() < 15) continue;
+    String start = want.substring(0, 15);
+    int dur = want.length() > 16 ? want.substring(16).toInt() : 60;
+    time_t t0 = nameEpoch(start), from = t0 - EV_PAD_PRE, to = t0 + dur + EV_PAD_POST;
 
-    rotateReq = true;  // cierra el archivo actual por si es el pedido
+    rotateReq = true;  // cierra el archivo actual por si el evento sigue ahi
     for (int i = 0; i < 30 && rotateReq; i++) delay(100);
-    String name = findRec(want);
-    if (name.isEmpty()) continue;
-    File f = SD_MMC.open("/rec/" + name);
-    int us = name.indexOf('_');
-    HTTPClient up;
-    up.setTimeout(60000);
-    up.begin(secureUp, String(SERVER_URL) + "/upload?name=" + name.substring(0, 15));
-    up.addHeader("X-Token", CAM_TOKEN);
-    up.addHeader("X-Fps10", String(us > 0 ? name.substring(us + 1).toInt() : 50));
-    int code = up.sendRequest("POST", &f, f.size());
-    Serial.printf("Subida de %s: %d\n", name.c_str(), code);
-    up.end();
-    f.close();
+
+    std::vector<String> names;
+    File dir = SD_MMC.open("/rec");
+    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+      String n = f.name();
+      time_t fs = nameEpoch(n);
+      if (fs >= from - (time_t)SEGMENT_S - 10 && fs <= to) names.push_back(n);
+    }
+    dir.close();
+    std::sort(names.begin(), names.end());
+    std::vector<Range> ranges;
+    size_t total = 0;
+    for (auto &n : names) {
+      Range r;
+      if (scanRange("/rec/" + n, from, to, r)) {
+        ranges.push_back(r);
+        total += r.len;
+      }
+    }
+    if (!total) continue;
+
+    secureUp.stop();
+    if (!secureUp.connect(host.c_str(), 443)) continue;
+    secureUp.setNoDelay(true);
+    secureUp.printf("POST /upload?name=%s HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nContent-Length: %u\r\n\r\n",
+                    start.c_str(), host.c_str(), CAM_TOKEN, (unsigned)total);
+    uint8_t *buf = (uint8_t *)malloc(16384);
+    bool ok = buf != nullptr;
+    for (auto &r : ranges) {
+      File f = SD_MMC.open(r.path);
+      f.seek(r.off);
+      size_t left = r.len;
+      while (ok && left) {
+        size_t n = f.read(buf, min(left, (size_t)16384));
+        if (!n || secureUp.write(buf, n) != n) ok = false;
+        left -= n;
+      }
+      f.close();
+    }
+    free(buf);
+    int code = ok ? readCode(secureUp) : -1;
+    Serial.printf("Subida del evento %s (%u bytes): %d\n", start.c_str(), (unsigned)total, code);
+    secureUp.stop();
   }
 }
 
 // ponytail: compara contra la foto anterior; una persona totalmente quieta deja de contar (la cubre HANG_MS)
-const size_t W8 = 40 * 30 * 2;  // 320x240 reducido 8 veces, RGB565
+const size_t W8 = 60 * 40 * 2;  // 480x320 reducido 8 veces, RGB565
 uint8_t cur[W8], prev[W8];
 bool havePrev = false;
 
@@ -276,7 +344,7 @@ void setup() {
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size = FRAMESIZE_QVGA; // 320x240
+  cfg.frame_size = FRAMESIZE_HVGA;  // 480x320
   cfg.jpeg_quality = 12;           // menor = mejor calidad
   cfg.fb_count = 2;
   cfg.fb_location = CAMERA_FB_IN_PSRAM;
@@ -293,8 +361,10 @@ void setup() {
   SD_MMC.setPins(39, 38, 40);  // CLK, CMD, D0
   sdOk = SD_MMC.begin("/sdcard", true);
   if (sdOk) SD_MMC.mkdir("/rec");
-  else Serial.println("SD no encontrada: se graban solo los eventos en el servidor");
+  else Serial.println("SD no encontrada: no hay grabacion completa, solo los eventos");
 
+  setenv("TZ", "UTC0", 1);
+  tzset();
   WiFi.setSleep(false);  // sin ahorro de energia: mas velocidad y menos retardo
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
@@ -321,8 +391,8 @@ void loop() {
   record(fb, start);
   float pct = motionPercent(fb);
   if (pct > MOTION_PCT) lastMotion = start;
-  // sin SD no hay otro respaldo: se sube todo, sin esperar movimiento
-  bool nowActive = !sdOk || (lastMotion && start - lastMotion < HANG_MS);
+  // al servidor solo suben los eventos; la grabacion continua queda en la SD
+  bool nowActive = lastMotion && start - lastMotion < HANG_MS;
   if (pct > 0.5) Serial.printf("movimiento %.1f%%\n", pct);  // para ajustar MOTION_PCT
 
   if (nowActive) {
@@ -330,7 +400,8 @@ void loop() {
       Serial.println("Evento: grabando");
       flushRing();
     }
-    enqueue(fb->buf, fb->len, start);
+    static uint32_t n = 0;
+    if (n++ % UPLOAD_EVERY == 0) enqueue(fb->buf, fb->len, start);
   } else {
     remember(fb, start);
   }

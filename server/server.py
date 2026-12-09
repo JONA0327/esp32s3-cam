@@ -9,7 +9,7 @@ GET  /live.jpg       ultima foto
 GET  /videos         lista de videos (JSON); "full-*" = grabacion completa traida de la SD
 GET  /videos/<name>  descarga un video
 POST /frames         la camara envia un lote de fotos
-POST /request?name=AAAAMMDD-HHMMSS   pide la grabacion completa de ese momento (hora UTC del evento)
+POST /request?name=<nombre del evento sin .mp4>   pide la grabacion completa de ese evento
 GET  /want, POST /upload?name=...    los usa la camara
 Todo pide el token: cabecera X-Token o ?token=
 """
@@ -29,6 +29,7 @@ frameno = 0
 recent = collections.deque(maxlen=64)  # (numero, ms, jpg) para /live
 wanted = []
 NAME = re.compile(r"\d{8}-\d{6}")
+NAME_REQ = re.compile(r"\d{8}-\d{6}(?:_\d+)?")  # inicio y, opcional, segundos de duracion
 latest = None
 seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
 GAP = 10  # segundos sin fotos = termino el evento
@@ -45,11 +46,30 @@ def to_mp4(path, fps):
         path.unlink()
 
 
+def records_to_mp4(part):
+    """El cuerpo de /upload son fotos [largo u32][ms u32][jpeg]: arma el mjpeg, calcula los fps y convierte."""
+    mj = part.with_suffix(".mjpeg")
+    n = ms0 = ms1 = 0
+    with open(part, "rb") as f, open(mj, "wb") as out:
+        while len(h := f.read(8)) == 8:
+            ln, ms = struct.unpack("<II", h)
+            jpg = f.read(ln)
+            if len(jpg) != ln or not jpg.startswith(b"\xff\xd8"):
+                break
+            out.write(jpg)
+            ms0 = ms0 if n else ms
+            ms1, n = ms, n + 1
+    part.unlink()
+    to_mp4(mj, (n - 1) * 1000 / (ms1 - ms0) if n > 1 and ms1 > ms0 else 5)
+
+
 def close_segment():
     global seg
-    path, _, count, ms0, ms1, _ = seg
+    path, last, count, ms0, ms1, start = seg
     seg = None
     fps = (count - 1) * 1000 / (ms1 - ms0) if ms1 > ms0 else 5
+    # la duracion va en el nombre: la app la manda al pedir la grabacion completa del evento
+    path = path.rename(path.with_name(f"{path.stem}_{int(last - start) + 1}.mjpeg"))
     threading.Thread(target=to_mp4, args=(path, fps)).start()
     for old in sorted(DIR.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
         old.unlink(missing_ok=True)
@@ -124,7 +144,7 @@ class Handler(BaseHTTPRequestHandler):
                 add_frame(jpg, ms)
                 off += 8 + n
             return self.reply(200)
-        if url.path == "/request" and NAME.fullmatch(name):
+        if url.path == "/request" and NAME_REQ.fullmatch(name):
             with lock:
                 if name not in wanted:
                     wanted.append(name)
@@ -143,10 +163,7 @@ class Handler(BaseHTTPRequestHandler):
                 part.unlink()
                 self.close_connection = True
                 return
-            final = part.with_suffix(".mjpeg")
-            part.replace(final)
-            fps = int(self.headers.get("X-Fps10") or 50) / 10
-            threading.Thread(target=to_mp4, args=(final, fps)).start()
+            threading.Thread(target=records_to_mp4, args=(part,)).start()
             return self.reply(200)
         self.close_connection = True
         self.reply(400)
@@ -190,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/videos":
             names = sorted(p.name for p in DIR.glob("*.mp4"))
             return self.reply(200, json.dumps(names).encode(), "application/json")
-        m = re.fullmatch(r"/videos/((?:full-)?\d{8}-\d{6}\.mp4)", path)
+        m = re.fullmatch(r"/videos/((?:full-)?\d{8}-\d{6}(?:_\d+)?\.mp4)", path)
         if m and (DIR / m[1]).is_file():
             # ponytail: sin Range; para adelantar video o iOS, servir la carpeta con Caddy/nginx
             return self.reply(200, (DIR / m[1]).read_bytes(), "video/mp4")

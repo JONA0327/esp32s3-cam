@@ -51,7 +51,7 @@ async function load() {
       const ask = document.createElement("button");
       ask.textContent = "Pedir completa";
       ask.onclick = async () => {
-        await fetch("/request?name=" + n.slice(0, 15) + "&" + q, { method: "POST" });
+        await fetch("/request?name=" + n.replace(".mp4", "") + "&" + q, { method: "POST" });
         $("msg").textContent = "Pedida. Aparecera como 'Completa' en unos minutos (solo si la camara tiene SD).";
       };
       li.append(ask);
