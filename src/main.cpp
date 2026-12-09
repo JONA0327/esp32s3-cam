@@ -8,15 +8,13 @@
 #include <time.h>
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, SERVER_URL, CAM_TOKEN
 
-const uint32_t FRAME_MS = 200;      // 5 fotos por segundo
+const uint32_t FRAME_MS = 66;       // objetivo 15 fotos por segundo (si la red no alcanza, va mas lento)
 const uint32_t HANG_MS = 20000;     // sigue enviando tantos ms despues del ultimo movimiento
 const int PRE = 10;                 // fotos guardadas ANTES del movimiento (10 = 2 s)
 const int PIXEL_TH = 40;            // cuanto debe cambiar un pixel para contar
 const float MOTION_PCT = 2.0;       // % de pixeles cambiados que cuenta como movimiento
 
-HTTPClient http;
 // ponytail: setInsecure cifra pero no valida el certificado; incrustar la CA raiz de Let's Encrypt si hace falta
-WiFiClientSecure secureClient;
 
 // ---- Grabacion continua en la SD: /rec/AAAAMMDD-HHMMSS_<fps*10>.mjpeg (hora UTC) ----
 const uint32_t SEGMENT_S = 300;  // segundos por archivo
@@ -149,14 +147,60 @@ struct Frame { uint8_t *buf; size_t len; uint32_t ms; };
 Frame ring[PRE];
 int head = 0;
 
-int sendFrame(const uint8_t *buf, size_t len, uint32_t ms) {
-  http.begin(secureClient, String(SERVER_URL) + "/frame");
-  http.addHeader("Content-Type", "image/jpeg");
-  http.addHeader("X-Token", CAM_TOKEN);
-  http.addHeader("X-Ms", String(ms));
-  int code = http.POST((uint8_t *)buf, len);
-  http.end();
-  return code;
+// ---- Envio en lotes: la captura no espera la respuesta del servidor ----
+// Cada foto va como [largo u32][ms u32][jpeg]; un lote = varias fotos en un solo POST /frames
+const size_t BATCH_CAP = 160000;
+const int BATCH_N = 6;
+const uint32_t BATCH_MS = 400;
+struct Batch { uint8_t *buf; size_t len; int n; uint32_t t0; };
+Batch batch = {};
+QueueHandle_t batchQ;
+uint32_t dropped = 0;
+
+void flushBatch() {
+  if (!batch.buf) return;
+  if (xQueueSend(batchQ, &batch, 0) != pdTRUE) {  // la red no alcanza: se pierde el lote
+    free(batch.buf);
+    dropped++;
+  }
+  batch = {};
+}
+
+void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
+  if (len + 8 > BATCH_CAP) return;
+  if (batch.buf && batch.len + 8 + len > BATCH_CAP) flushBatch();
+  if (!batch.buf) {
+    batch.buf = (uint8_t *)ps_malloc(BATCH_CAP);
+    if (!batch.buf) return;
+    batch.t0 = millis();
+  }
+  uint32_t l = len;
+  memcpy(batch.buf + batch.len, &l, 4);
+  memcpy(batch.buf + batch.len + 4, &ms, 4);
+  memcpy(batch.buf + batch.len + 8, jpg, len);
+  batch.len += 8 + len;
+  if (++batch.n >= BATCH_N || millis() - batch.t0 >= BATCH_MS) flushBatch();
+}
+
+void sendTask(void *) {
+  WiFiClientSecure sc;
+  sc.setInsecure();
+  HTTPClient hs;
+  hs.setReuse(true);
+  Batch b;
+  for (;;) {
+    xQueueReceive(batchQ, &b, portMAX_DELAY);
+    hs.begin(sc, String(SERVER_URL) + "/frames");
+    hs.addHeader("Content-Type", "application/octet-stream");
+    hs.addHeader("X-Token", CAM_TOKEN);
+    int code = hs.POST(b.buf, b.len);
+    hs.end();
+    free(b.buf);
+    if (code != 200) {
+      Serial.printf("Fallo al enviar: %d\n", code);
+      delay(1000);
+    }
+  }
 }
 
 void remember(camera_fb_t *fb, uint32_t ms) {
@@ -172,7 +216,7 @@ void remember(camera_fb_t *fb, uint32_t ms) {
 void flushRing() {
   for (int i = 0; i < PRE; i++) {
     Frame &f = ring[(head + i) % PRE];
-    if (f.buf) sendFrame(f.buf, f.len, f.ms);
+    if (f.buf) enqueue(f.buf, f.len, f.ms);
     free(f.buf);
     f.buf = nullptr;
   }
@@ -226,9 +270,9 @@ void setup() {
 
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   configTime(0, 0, "pool.ntp.org");
-  xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 1, nullptr, 0);
-  secureClient.setInsecure();
-  http.setReuse(true);
+  batchQ = xQueueCreate(3, sizeof(Batch));
+  xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(uploadTask, "upload", 16384, nullptr, 1, nullptr, 0);
 }
 
 void loop() {
@@ -257,14 +301,21 @@ void loop() {
       Serial.println("Evento: grabando");
       flushRing();
     }
-    int code = sendFrame(fb->buf, fb->len, start);
-    if (code != 200) Serial.printf("Fallo al enviar: %d\n", code);
+    enqueue(fb->buf, fb->len, start);
   } else {
+    flushBatch();  // manda lo que quede del evento
     remember(fb, start);
   }
   active = nowActive;
   esp_camera_fb_return(fb);
 
+  static uint32_t statT = 0, statN = 0, statSend = 0;
+  statN++;
+  statSend += millis() - start;
+  if (millis() - statT > 5000) {
+    Serial.printf("[fps %.1f, %lu ms por ciclo, lotes perdidos %lu]\n", statN * 1000.0f / (millis() - statT), statSend / statN, dropped);
+    statT = millis(); statN = statSend = 0;
+  }
   uint32_t spent = millis() - start;
   if (spent < FRAME_MS) delay(FRAME_MS - spent);
 }

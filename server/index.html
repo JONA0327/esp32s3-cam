@@ -22,10 +22,9 @@ localStorage.token = token;
 const q = "token=" + encodeURIComponent(token);
 const $ = id => document.getElementById(id);
 
-// En vivo: pide la siguiente foto al terminar de cargar la anterior
+// En vivo: el servidor empuja las fotos; si se corta, reconecta
 const live = $("live");
-const next = () => { live.src = "/live.jpg?" + q + "&t=" + Date.now(); };
-live.onload = () => setTimeout(next, 250);
+const next = () => { live.src = "/live?" + q + "&t=" + Date.now(); };
 live.onerror = () => setTimeout(next, 2000);
 next();
 

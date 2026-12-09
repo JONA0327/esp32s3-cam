@@ -4,14 +4,16 @@ Uso:  CAM_TOKEN=un-secreto-largo python3 server.py   (ffmpeg instalado para gene
 
 POST /frame          la camara envia un JPEG
 GET  /               pagina web (en vivo + grabaciones)
+GET  /live           video en vivo (MJPEG, para <img>)
 GET  /live.jpg       ultima foto
 GET  /videos         lista de videos (JSON); "full-*" = grabacion completa traida de la SD
 GET  /videos/<name>  descarga un video
+POST /frames         la camara envia un lote de fotos
 POST /request?name=AAAAMMDD-HHMMSS   pide la grabacion completa de ese momento (hora UTC del evento)
 GET  /want, POST /upload?name=...    los usa la camara
 Todo pide el token: cabecera X-Token o ?token=
 """
-import hmac, json, os, re, shutil, subprocess, threading, time
+import collections, hmac, json, os, re, shutil, struct, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -22,6 +24,9 @@ SEGMENT = int(os.environ.get("SEGMENT", 300))  # segundos por video
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados (288 x 5 min = 24 h)
 
 lock = threading.Lock()
+cond = threading.Condition()  # avisa a los espectadores de /live que llego una foto
+frameno = 0
+recent = collections.deque(maxlen=64)  # (numero, ms, jpg) para /live
 wanted = []
 NAME = re.compile(r"\d{8}-\d{6}")
 latest = None
@@ -62,6 +67,11 @@ def add_frame(jpg, ms):
         with open(seg[0], "ab") as f:
             f.write(jpg)
         seg[1], seg[2], seg[4], latest = now, seg[2] + 1, ms, jpg
+    global frameno
+    with cond:
+        frameno += 1
+        recent.append((frameno, ms, jpg))
+        cond.notify_all()
 
 
 def watchdog():
@@ -103,6 +113,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400)
             add_frame(jpg, int(self.headers.get("X-Ms") or 0))
             return self.reply(200)
+        if url.path == "/frames" and 0 < size <= 2_000_000:  # lote: [largo u32][ms u32][jpeg]...
+            body = self.rfile.read(size)
+            off = 0
+            while off + 8 <= len(body):
+                n, ms = struct.unpack_from("<II", body, off)
+                jpg = body[off + 8:off + 8 + n]
+                if len(jpg) != n or not jpg.startswith(b"\xff\xd8"):
+                    return self.reply(400)
+                add_frame(jpg, ms)
+                off += 8 + n
+            return self.reply(200)
         if url.path == "/request" and NAME.fullmatch(name):
             with lock:
                 if name not in wanted:
@@ -136,6 +157,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, (Path(__file__).parent / "index.html").read_bytes(), "text/html; charset=utf-8")
         if not self.authorized():
             return
+        if path == "/live":  # video en vivo: cada foto se empuja apenas llega
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with cond:
+                seen = frameno
+            prev_ms = None
+            try:
+                while True:
+                    with cond:
+                        cond.wait_for(lambda: frameno != seen, 15)
+                        todo = [f for f in recent if f[0] > seen][-40:]
+                    if not todo:
+                        continue
+                    seen = todo[-1][0]
+                    for _, ms, jpg in todo:  # reparte el lote al ritmo real de la camara
+                        if prev_ms is not None:
+                            time.sleep(min(max((ms - prev_ms) / 1000, 0), 0.2))
+                        prev_ms = ms
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
+            except OSError:
+                return
         if path == "/live.jpg" and latest:
             return self.reply(200, latest, "image/jpeg")
         if path == "/want":
