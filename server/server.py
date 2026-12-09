@@ -9,6 +9,7 @@ GET  /live.jpg       ultima foto
 GET  /videos         lista de videos (JSON); "full-*" = grabacion completa traida de la SD
 GET  /videos/<name>  descarga un video
 POST /frames         la camara envia un lote de fotos
+POST /delete?name=<video>.mp4   borra un video
 POST /request?name=<nombre del evento sin .mp4>   pide la grabacion completa de ese evento
 GET  /want, POST /upload?name=...    los usa la camara
 Todo pide el token: cabecera X-Token o ?token=
@@ -29,6 +30,7 @@ frameno = 0
 recent = collections.deque(maxlen=64)  # (numero, ms, jpg) para /live
 wanted = []
 NAME = re.compile(r"\d{8}-\d{6}")
+VIDEO = re.compile(r"(?:full-)?\d{8}-\d{6}(?:_\d+)?\.mp4")
 NAME_REQ = re.compile(r"\d{8}-\d{6}(?:_\d+)?")  # inicio y, opcional, segundos de duracion
 latest = None
 seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
@@ -143,6 +145,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400)
                 add_frame(jpg, ms)
                 off += 8 + n
+            return self.reply(200)
+        if url.path == "/delete" and VIDEO.fullmatch(name):
+            (DIR / name).unlink(missing_ok=True)
             return self.reply(200)
         if url.path == "/request" and NAME_REQ.fullmatch(name):
             with lock:

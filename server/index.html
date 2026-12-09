@@ -47,6 +47,15 @@ async function load() {
     play.textContent = "Ver";
     play.onclick = () => { $("player").hidden = false; $("player").src = "/videos/" + n + "?" + q; $("player").play(); };
     li.append(play);
+    const del = document.createElement("button");
+    del.textContent = "Borrar";
+    del.onclick = async () => {
+      if (!confirm("¿Borrar este video? No se puede deshacer.")) return;
+      await fetch("/delete?name=" + n + "&" + q, { method: "POST" });
+      if ($("player").src.includes(n)) { $("player").pause(); $("player").hidden = true; }
+      li.remove();
+    };
+    li.append(del);
     if (!full) {
       const ask = document.createElement("button");
       ask.textContent = "Pedir completa";
