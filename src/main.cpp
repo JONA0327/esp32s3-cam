@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include "esp_camera.h"
 #include "img_converters.h"
 #include <SD_MMC.h>
@@ -14,6 +15,8 @@ const int PIXEL_TH = 40;            // cuanto debe cambiar un pixel para contar
 const float MOTION_PCT = 2.0;       // % de pixeles cambiados que cuenta como movimiento
 
 HTTPClient http;
+// ponytail: setInsecure cifra pero no valida el certificado; incrustar la CA raiz de Let's Encrypt si hace falta
+WiFiClientSecure secureClient;
 
 // ---- Grabacion continua en la SD: /rec/AAAAMMDD-HHMMSS_<fps*10>.mjpeg (hora UTC) ----
 const uint32_t SEGMENT_S = 300;  // segundos por archivo
@@ -95,11 +98,13 @@ String findRec(const String &want) {
 // Corre aparte: pregunta al servidor si alguien pidio la grabacion completa y la sube desde la SD.
 // ponytail: si el pedido no existe en la SD (ya borrado) se ignora sin avisar a la app
 void uploadTask(void *) {
+  WiFiClientSecure secureUp;
+  secureUp.setInsecure();
   for (;;) {
     delay(5000);
     if (WiFi.status() != WL_CONNECTED || !sdOk) continue;
     HTTPClient h;
-    h.begin(String(SERVER_URL) + "/want");
+    h.begin(secureUp, String(SERVER_URL) + "/want");
     h.addHeader("X-Token", CAM_TOKEN);
     String want = h.GET() == 200 ? h.getString() : "";
     h.end();
@@ -113,7 +118,7 @@ void uploadTask(void *) {
     int us = name.indexOf('_');
     HTTPClient up;
     up.setTimeout(60000);
-    up.begin(String(SERVER_URL) + "/upload?name=" + name.substring(0, 15));
+    up.begin(secureUp, String(SERVER_URL) + "/upload?name=" + name.substring(0, 15));
     up.addHeader("X-Token", CAM_TOKEN);
     up.addHeader("X-Fps10", String(us > 0 ? name.substring(us + 1).toInt() : 50));
     int code = up.sendRequest("POST", &f, f.size());
@@ -145,7 +150,7 @@ Frame ring[PRE];
 int head = 0;
 
 int sendFrame(const uint8_t *buf, size_t len, uint32_t ms) {
-  http.begin(String(SERVER_URL) + "/frame");
+  http.begin(secureClient, String(SERVER_URL) + "/frame");
   http.addHeader("Content-Type", "image/jpeg");
   http.addHeader("X-Token", CAM_TOKEN);
   http.addHeader("X-Ms", String(ms));
@@ -222,6 +227,7 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   configTime(0, 0, "pool.ntp.org");
   xTaskCreatePinnedToCore(uploadTask, "upload", 8192, nullptr, 1, nullptr, 0);
+  secureClient.setInsecure();
   http.setReuse(true);
 }
 

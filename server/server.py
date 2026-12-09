@@ -3,6 +3,7 @@
 Uso:  CAM_TOKEN=un-secreto-largo python3 server.py   (ffmpeg instalado para generar mp4)
 
 POST /frame          la camara envia un JPEG
+GET  /               pagina web (en vivo + grabaciones)
 GET  /live.jpg       ultima foto
 GET  /videos         lista de videos (JSON); "full-*" = grabacion completa traida de la SD
 GET  /videos/<name>  descarga un video
@@ -130,9 +131,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(400)
 
     def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/":  # la pagina no lleva datos; los pide con el token
+            return self.reply(200, (Path(__file__).parent / "index.html").read_bytes(), "text/html; charset=utf-8")
         if not self.authorized():
             return
-        path = urlparse(self.path).path
         if path == "/live.jpg" and latest:
             return self.reply(200, latest, "image/jpeg")
         if path == "/want":

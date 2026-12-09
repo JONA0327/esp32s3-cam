@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Camara</title>
+<style>
+  body { font-family: sans-serif; background: #111; color: #eee; margin: 0; padding: 12px; max-width: 700px; margin: auto; }
+  img, video { width: 100%; background: #000; border-radius: 6px; }
+  li { margin: 10px 0; list-style: none; }
+  button { font-size: 15px; margin-left: 8px; }
+  #msg { color: #fa0; min-height: 1.2em; }
+</style>
+<h2>En vivo</h2>
+<img id="live" alt="Esperando fotos de la camara...">
+<h2>Grabaciones</h2>
+<p id="msg"></p>
+<ul id="list" style="padding:0"></ul>
+<video id="player" controls hidden></video>
+<script>
+let token = localStorage.token || prompt("Token de la camara");
+localStorage.token = token;
+const q = "token=" + encodeURIComponent(token);
+const $ = id => document.getElementById(id);
+
+// En vivo: pide la siguiente foto al terminar de cargar la anterior
+const live = $("live");
+const next = () => { live.src = "/live.jpg?" + q + "&t=" + Date.now(); };
+live.onload = () => setTimeout(next, 250);
+live.onerror = () => setTimeout(next, 2000);
+next();
+
+// Los nombres vienen en UTC: AAAAMMDD-HHMMSS
+const when = n => {
+  const m = n.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/);
+  return new Date(Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6])).toLocaleString();
+};
+
+async function load() {
+  const r = await fetch("/videos?" + q);
+  if (r.status === 401) { localStorage.removeItem("token"); $("msg").textContent = "Token incorrecto, recarga la pagina."; return; }
+  const names = (await r.json()).reverse();
+  $("list").innerHTML = "";
+  for (const n of names) {
+    const full = n.startsWith("full-");
+    const li = document.createElement("li");
+    li.textContent = (full ? "Completa: " : "Evento: ") + when(n);
+    const play = document.createElement("button");
+    play.textContent = "Ver";
+    play.onclick = () => { $("player").hidden = false; $("player").src = "/videos/" + n + "?" + q; $("player").play(); };
+    li.append(play);
+    if (!full) {
+      const ask = document.createElement("button");
+      ask.textContent = "Pedir completa";
+      ask.onclick = async () => {
+        await fetch("/request?name=" + n.slice(0, 15) + "&" + q, { method: "POST" });
+        $("msg").textContent = "Pedida. Aparecera como 'Completa' en unos minutos (solo si la camara tiene SD).";
+      };
+      li.append(ask);
+    }
+    $("list").append(li);
+  }
+}
+load();
+setInterval(load, 15000);
+</script>
