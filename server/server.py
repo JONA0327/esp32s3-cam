@@ -78,7 +78,12 @@ def close_segment():
     seg = None
     fps = (count - 1) * 1000 / (ms1 - ms0) if ms1 > ms0 else 5
     # la duracion va en el nombre: la app la manda al pedir la grabacion completa del evento
+    ok = detect.confirmed(start)
     found = detect.tags(start)  # lo que detecto el modelo en el evento
+    if detect.enabled() and not ok:  # solo hubo movimiento, el modelo no vio nada relevante: falsa alarma
+        path.unlink(missing_ok=True)
+        print("Evento descartado (sin personas, vehiculos ni animales):", path.stem)
+        return
     path = path.rename(path.with_name(f"{path.stem}_{int(last - start) + 1}{'_' + found if found else ''}.mjpeg"))
     threading.Thread(target=to_mp4, args=(path, fps)).start()
     for old in sorted(DIR.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
@@ -90,10 +95,14 @@ def add_frame(jpg, ms):
     global latest, seg
     with lock:
         now = time.time()
+        carry = False
         if seg and now - seg[5] >= SEGMENT:
+            carry = detect.confirmed(seg[5])  # el evento sigue: la parte nueva hereda la confirmacion
             close_segment()
         if not seg:
             seg = [DIR / (time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + ".mjpeg"), now, 0, ms, ms, now]
+            if carry:
+                detect.mark(now)
         with open(seg[0], "ab") as f:
             f.write(jpg)
         seg[1], seg[2], seg[4], latest = now, seg[2] + 1, ms, jpg
@@ -125,9 +134,12 @@ detect.notify = add_alert
 def watchdog():
     while True:
         time.sleep(3)
-        with lock:
-            if seg and time.time() - seg[1] > GAP:
-                close_segment()
+        try:
+            with lock:
+                if seg and time.time() - seg[1] > GAP:
+                    close_segment()
+        except Exception as e:  # que un error no deje de cerrar eventos
+            print("Error al cerrar el evento:", e)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -244,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, latest, "image/jpeg")
         if path == "/status":  # la pagina avisa si hay un evento grabandose
             with lock:
-                rec = bool(seg and time.time() - seg[1] < GAP)
+                rec = bool(seg and time.time() - seg[1] < GAP and (not detect.enabled() or detect.confirmed(seg[5])))
             return self.reply(200, json.dumps({"recording": rec}).encode(), "application/json")
         if path == "/alerts":
             with lock:
