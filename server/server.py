@@ -31,7 +31,7 @@ POST /alerts/delete?id=<id>, /alerts/clear   quita una alerta o todas
 GET  /status                   {"recording": [ids de camaras grabando un evento]}
 """
 import detect
-import collections, hashlib, hmac, json, os, re, secrets, shutil, smtplib, socket, sqlite3, struct, subprocess, sys, threading, time
+import collections, hashlib, hmac, json, os, re, secrets, select, shutil, smtplib, socket, sqlite3, struct, subprocess, sys, threading, time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -300,6 +300,7 @@ class Cam:
         self.frameno = 0
         self.recent = collections.deque(maxlen=300)  # (numero, ms, jpg, hora de captura) para /live
         self.latest = None
+        self.viewers = 0  # espectadores de /live ahora mismo
         self.wanted = []
         self.boot, self.nextseq, self.held = None, 0, {}  # lotes de /frames que llegaron antes que el anterior
         self.seqlock = threading.Lock()
@@ -322,30 +323,33 @@ class Cam:
         for old in sorted(self.dir.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
             old.unlink(missing_ok=True)
 
-    def add_batch(self, boot, seq, frames, base=None):
+    def add_batch(self, boot, seq, frames, base=None, live=False):
         """La camara sube por varias conexiones a la vez: los lotes pueden llegar desordenados; aqui se reordenan por seq."""
         with self.seqlock:
             if boot != self.boot:  # la camara se reinicio: numeracion nueva
                 self.boot, self.nextseq, self.held = boot, 0, {}
             if seq >= self.nextseq:
-                self.held[seq] = (frames, time.time(), base)
+                self.held[seq] = (frames, time.time(), base, live)
             self.flush()
 
     def flush(self):
-        """Entrega los lotes en orden; si falta uno por mas de 3 s (su envio fallo) sigue sin el. Llamar con seqlock."""
+        """Entrega los lotes en orden; si falta uno por mas de 1 s (su envio fallo) sigue sin el. Llamar con seqlock."""
         while self.held:
             if self.nextseq in self.held:
-                frames, _, base = self.held.pop(self.nextseq)
+                frames, _, base, live = self.held.pop(self.nextseq)
                 self.nextseq += 1
                 for jpg, ms in frames:
-                    self.add_frame(jpg, ms, base + ms / 1000 if base else None)
-            elif time.time() - min(h[1] for h in self.held.values()) > 3 or len(self.held) > 6:
+                    self.add_frame(jpg, ms, base + ms / 1000 if base else None, live)
+            elif time.time() - min(h[1] for h in self.held.values()) > 1 or len(self.held) > 6:
                 self.nextseq = min(self.held)
             else:
                 break
 
     # ms = reloj de la camara, da los fps reales aunque las fotos lleguen en rafaga
-    def add_frame(self, jpg, ms, cap=None):
+    def add_frame(self, jpg, ms, cap=None, live=False):
+        if live:  # fotos solo para ver en vivo: no se graban ni se analizan
+            self.latest = jpg
+            return self.publish(jpg, ms, cap)
         with self.lock:
             now = time.time()
             carry = False
@@ -362,6 +366,9 @@ class Cam:
             self.seg[1], self.seg[2], self.seg[4], self.latest = now, self.seg[2] + 1, ms, jpg
             event = (self.id, self.seg[5])
         detect.submit(jpg, event)
+        self.publish(jpg, ms, cap)
+
+    def publish(self, jpg, ms, cap):
         with self.cond:
             self.frameno += 1
             self.recent.append((self.frameno, ms, jpg, cap or time.time()))  # cap = hora (del servidor) en que la camara tomo la foto
@@ -439,6 +446,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(401)
         return None
 
+    def client_gone(self):
+        r, _, _ = select.select([self.connection], [], [], 0)
+        try:
+            return bool(r) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
     def json(self, obj):
         self.reply(200, json.dumps(obj).encode(), "application/json")
 
@@ -510,11 +524,12 @@ class Handler(BaseHTTPRequestHandler):
             seq, boot, xnow = self.headers.get("X-Seq"), self.headers.get("X-Boot"), self.headers.get("X-Now", "")
             # hora del servidor en que el reloj de la camara marcaba 0: con ella cada foto tiene su hora real de captura
             base = time.time() - int(xnow) / 1000 if xnow.isdigit() else None
+            live = self.headers.get("X-Live") == "1"
             if seq and seq.isdigit() and boot:
-                cam.add_batch(boot, int(seq), frames, base)
+                cam.add_batch(boot, int(seq), frames, base, live)
             else:  # camara con firmware viejo: sin numeracion
                 for jpg, ms in frames:
-                    cam.add_frame(jpg, ms, base + ms / 1000 if base else None)
+                    cam.add_frame(jpg, ms, base + ms / 1000 if base else None, live)
             if t1 - t0 > 1 or time.time() - t1 > 0.3:  # diagnostico: cuanto tarda la red en traer el lote y cuanto el servidor en procesarlo
                 print(f"/frames cam {who}: {size // 1024} KB en {t1 - t0:.1f}s de red, {time.time() - t1:.2f}s de proceso", flush=True)
             return self.reply(200)
@@ -572,6 +587,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/pair/poll":  # la camara pregunta si ya la reclamaron
             code, body = pair_poll(qs.get("code", [""])[0])
             return self.reply(code, body)
+        if path == "/watch":  # la camara pregunta si alguien la esta mirando (1) para transmitir aunque no haya movimiento
+            cid = self.need("cam")
+            if not cid:
+                return
+            return self.reply(200, b"1" if get_cam(cid).viewers > 0 else b"0")
         if path == "/want":  # la camara pregunta si pidieron la grabacion completa de un evento
             cid = self.need("cam")
             if not cid:
@@ -602,12 +622,16 @@ class Handler(BaseHTTPRequestHandler):
             with cam.cond:
                 seen = cam.frameno
             delay = LIVE_DELAY  # margen de este espectador: sube si la red se atrasa y baja poco a poco al minimo
+            with cam.cond:
+                cam.viewers += 1
             try:
                 while True:
                     with cam.cond:
-                        cam.cond.wait_for(lambda: cam.frameno != seen, 15)
+                        cam.cond.wait_for(lambda: cam.frameno != seen, 1)
                         todo = [f for f in cam.recent if f[0] > seen][-200:]
                     if not todo:
+                        if self.client_gone():  # sin fotos no hay escritura que falle: se mira si el cliente cerro la conexion
+                            return
                         continue
                     seen = todo[-1][0]
                     for _, ms, jpg, cap in todo:
@@ -623,6 +647,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
             except OSError:
                 return
+            finally:
+                with cam.cond:
+                    cam.viewers -= 1
         if path == "/live.jpg" and cid and get_cam(cid).latest:
             return self.reply(200, get_cam(cid).latest, "image/jpeg")
         if path == "/status":  # la app avisa que camaras estan grabando un evento

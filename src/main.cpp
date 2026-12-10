@@ -147,6 +147,7 @@ void uploadTask(void *) {
     delay(5000);
     if (WiFi.status() != WL_CONNECTED || !sdOk) continue;
     HTTPClient h;
+    h.setReuse(false);
     h.begin(secureUp, String(SERVER_URL) + "/want");
     h.addHeader("X-Token", camToken);
     int wc = h.GET();
@@ -156,7 +157,10 @@ void uploadTask(void *) {
     }
     String want = wc == 200 ? h.getString() : "";  // "AAAAMMDD-HHMMSS_<segundos>"
     h.end();
-    if (want.length() < 15) continue;
+    if (want.length() < 15) {
+      secureUp.stop();  // sin pedido: libera la conexion (la memoria TLS es escasa)
+      continue;
+    }
     String start = want.substring(0, 15);
     int dur = want.length() > 16 ? want.substring(16).toInt() : 60;
     time_t t0 = nameEpoch(start), from = t0 - EV_PAD_PRE, to = t0 + dur + EV_PAD_POST;
@@ -233,7 +237,8 @@ int head = 0;
 // ---- Envio sin esperar: la tarea de red manda lo acumulado apenas termina el envio anterior ----
 // Cada foto va como [largo u32][ms u32][jpeg]; si la red es lenta el lote crece solo, si es rapida va de a 1-2 fotos.
 const size_t BATCH_CAP = 64000;  // ~6 fotos: lotes chicos = la cola se vacia y se controla de a poco
-struct Batch { uint8_t *buf; size_t len; int n; };
+struct Batch { uint8_t *buf; size_t len; int n; bool live; bool hasSeq; uint32_t seq; int tries; };  // live = solo fotos para el video en vivo (no son un evento)
+volatile bool watched = false;  // el servidor avisa que alguien esta mirando esta camara
 Batch pending = {};
 const int SEND_CONNS = 3;  // conexiones de subida en paralelo
 const int QN = 4;  // tope de atraso: ~4 lotes (poco mas de 1 s de video); lo mas viejo se tira  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
@@ -242,7 +247,7 @@ int readyN = 0;
 SemaphoreHandle_t mux;
 uint32_t dropped = 0;
 
-void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
+void enqueue(const uint8_t *jpg, size_t len, uint32_t ms, bool live = false) {
   if (len + 8 > BATCH_CAP) return;
   xSemaphoreTake(mux, portMAX_DELAY);
   // Si la subida no alcanza, la cola crece: se manda 1 de cada 2 (o 1 de cada 4) fotos, parejo, en vez de congelar y saltar.
@@ -265,6 +270,7 @@ void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
   if (!pending.buf) {
     pending.buf = (uint8_t *)ps_malloc(BATCH_CAP);
     pending.len = pending.n = 0;
+    pending.live = live;
   }
   if (pending.buf) {
     uint32_t l = len;
@@ -272,6 +278,7 @@ void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
     memcpy(pending.buf + pending.len + 4, &ms, 4);
     memcpy(pending.buf + pending.len + 8, jpg, len);
     pending.len += 8 + len;
+    pending.live = pending.n ? (pending.live && live) : live;
     pending.n++;
   }
   xSemaphoreGive(mux);
@@ -289,8 +296,8 @@ int postBatch(WiFiClientSecure &sc, const Batch &b, uint32_t seq) {
     if (!sc.connect(host.c_str(), 443)) return -1;
     sc.setNoDelay(true);
   }
-  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nX-Boot: %u\r\nX-Seq: %u\r\nX-Now: %u\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
-            host.c_str(), camToken.c_str(), (unsigned)bootId, (unsigned)seq, (unsigned)millis(), (unsigned)b.len);
+  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nX-Boot: %u\r\nX-Seq: %u\r\nX-Now: %u\r\nX-Live: %u\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
+            host.c_str(), camToken.c_str(), (unsigned)bootId, (unsigned)seq, (unsigned)millis(), (unsigned)b.live, (unsigned)b.len);
   if (sc.write(b.buf, b.len) != b.len) {
     sc.stop();
     return -2;
@@ -312,7 +319,6 @@ void sendTask(void *) {
   for (;;) {
     xSemaphoreTake(mux, portMAX_DELAY);
     Batch b;
-    uint32_t seq = 0;
     if (readyN) {  // primero los lotes llenos, del mas viejo al mas nuevo
       b = ready[0];
       memmove(ready, ready + 1, sizeof(Batch) * (QN - 1));
@@ -321,22 +327,41 @@ void sendTask(void *) {
       b = pending;
       pending = {};
     }
-    if (b.buf) seq = nextSeq++;
+    if (b.buf && !b.hasSeq) {  // el numero se asigna una sola vez: si el envio falla y se reintenta, no deja un hueco
+      b.seq = nextSeq++;
+      b.hasSeq = true;
+    }
     xSemaphoreGive(mux);
     if (!b.buf) {
       delay(5);
       continue;
     }
     uint32_t t = millis();
-    int code = postBatch(sc, b, seq);
-    free(b.buf);
+    int code = postBatch(sc, b, b.seq);
     sendMs += millis() - t;
     sendN++;
-    sendFrames += b.n;
-    if (code != 200) {
-      Serial.printf("Fallo al enviar: %d\n", code);
-      delay(1000);
+    if (code == 200) {
+      sendFrames += b.n;
+      free(b.buf);
+      continue;
     }
+    Serial.printf("Fallo al enviar: %d (intento %d)\n", code, b.tries + 1);
+    bool requeued = false;
+    if (++b.tries < 3) {  // se reintenta al frente de la cola en vez de perder las fotos
+      xSemaphoreTake(mux, portMAX_DELAY);
+      if (readyN < QN) {
+        memmove(ready + 1, ready, sizeof(Batch) * readyN);
+        ready[0] = b;
+        readyN++;
+        requeued = true;
+      }
+      xSemaphoreGive(mux);
+    }
+    if (!requeued) {
+      free(b.buf);
+      dropped++;
+    }
+    delay(300);
   }
 }
 
@@ -429,21 +454,40 @@ void lanTask(void *) {
   }
 }
 
-// Cada 20 s le dice al servidor en que IP local esta y con que clave se ve; asi la app sabe donde buscarla.
-void infoTask(void *) {
+// Una sola tarea de consultas al servidor: cada 3 s pregunta si alguien esta mirando esta camara por el servidor (si si,
+// sube fotos aunque no haya movimiento) y cada 20 s le dice en que IP local esta y con que clave se ve.
+// Cierra la conexion tras cada consulta: una conexion TLS abierta ocupa ~40 KB y la memoria de la camara no da para mas.
+void pollTask(void *) {
   WiFiClientSecure sc;
   sc.setInsecure();
   delay(3000);
-  for (;;) {
+  for (uint32_t n = 0;; n++) {
     if (WiFi.status() == WL_CONNECTED) {
       HTTPClient h;
-      h.begin(sc, String(SERVER_URL) + "/cam/info");
+      h.setReuse(false);
+      h.begin(sc, String(SERVER_URL) + "/watch");
       h.addHeader("X-Token", camToken);
-      h.addHeader("Content-Type", "text/plain");
-      h.POST("ip=" + WiFi.localIP().toString() + "&key=" + viewKey);
+      int code = h.GET();
+      if (code == 200) watched = h.getString() == "1";
       h.end();
+      sc.stop();
+      if (n % 7 == 0) {
+        HTTPClient i;
+        i.setReuse(false);
+        i.begin(sc, String(SERVER_URL) + "/cam/info");
+        i.addHeader("X-Token", camToken);
+        i.addHeader("Content-Type", "text/plain");
+        int c = i.POST("ip=" + WiFi.localIP().toString() + "&key=" + viewKey);
+        i.end();
+        sc.stop();
+        static int lastCode = 0;
+        if (c != lastCode) {  // solo cuando cambia: 200 = el servidor ya tiene la direccion local; 401 = servidor sin actualizar
+          Serial.printf("Aviso de IP local al servidor: %d\n", c);
+          lastCode = c;
+        }
+      }
     }
-    delay(20000);
+    delay(3000);
   }
 }
 
@@ -590,7 +634,7 @@ void setup() {
   lanMux = xSemaphoreCreateMutex();
   lanBuf = (uint8_t *)ps_malloc(LAN_CAP);
   xTaskCreatePinnedToCore(lanTask, "lan", 8192, nullptr, 1, nullptr, 0);
-  xTaskCreatePinnedToCore(infoTask, "info", 16384, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(pollTask, "poll", 16384, nullptr, 1, nullptr, 0);
   // ponytail: una conexion TLS sola sube ~65 KB/s (ventana TCP chica / latencia); 3 en paralelo triplican la subida
   for (int i = 0; i < SEND_CONNS; i++) xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(uploadTask, "upload", 16384, nullptr, 1, nullptr, 0);
@@ -628,6 +672,8 @@ void loop() {
     if (n++ % UPLOAD_EVERY == 0) enqueue(fb->buf, fb->len, start);
   } else {
     remember(fb, start);
+    static uint32_t m = 0;  // sin movimiento pero alguien mirando: fotos solo para el video en vivo
+    if (watched && m++ % UPLOAD_EVERY == 0) enqueue(fb->buf, fb->len, start, true);
   }
   active = nowActive;
   esp_camera_fb_return(fb);
@@ -636,8 +682,9 @@ void loop() {
   statN++;
   statSend += millis() - start;
   if (millis() - statT > 5000) {
-    Serial.printf("[señal %d dBm | captura %.1f fps | envio: %lu ms por POST, %.1f fotos por POST | lotes perdidos %lu]\n",
-                  WiFi.RSSI(), statN * 1000.0f / (millis() - statT), sendN ? sendMs / sendN : 0, sendN ? (float)sendFrames / sendN : 0, dropped);
+    Serial.printf("[señal %d dBm | captura %.1f fps | envio: %lu ms por POST, %.1f fotos por POST | lotes perdidos %lu | memoria libre %u KB (minima %u, bloque %u)]\n",
+                  WiFi.RSSI(), statN * 1000.0f / (millis() - statT), sendN ? sendMs / sendN : 0, sendN ? (float)sendFrames / sendN : 0, dropped,
+                  (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMinFreeHeap() / 1024), (unsigned)(ESP.getMaxAllocHeap() / 1024));
     sendMs = sendN = sendFrames = 0;
     statT = millis(); statN = statSend = 0;
   }

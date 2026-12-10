@@ -36,7 +36,7 @@ Consola por el puerto serial (115200), o con `camconsola` en cmd: `status`, `cod
 
 ## Como esta pensado el video
 
-- La camara captura a ~20 fotos/s (320x240) y sube **solo los eventos** (la grabacion continua queda en la SD).
+- La camara captura a ~20 fotos/s (320x240). Por el servidor sube los eventos con movimiento y, **ademas, todo el tiempo que alguien este mirando** (cada 3 s pregunta a `/watch`; esas fotos son solo para ver en vivo, no se graban). La grabacion continua queda en la SD.
 - La subida va por 3 conexiones HTTPS en paralelo; el servidor reordena los lotes (`X-Seq`).
 - Si la red no alcanza, la camara manda 1 de cada 2 (o 4) fotos, parejo, en vez de congelar. La cola es corta para que el atraso no crezca.
 - Cada lote lleva el reloj de la camara (`X-Now`): el servidor sabe la hora real de captura de cada foto y no muestra en vivo nada de mas de `LIVE_MAXAGE` segundos.
@@ -45,6 +45,10 @@ Consola por el puerto serial (115200), o con `camconsola` en cmd: `status`, `cod
 **Video directo en la red local:** la camara tambien sirve su video en `http://<IP de la camara>:81/stream?key=<clave>` (la clave cambia en cada arranque; `status` por serial muestra la direccion completa). Cada 20 s la camara avisa su IP y clave al servidor (`/cam/info`), que se las da a la app en la lista de camaras. La app prueba primero esa direccion (2 s); si no responde (esta fuera de casa) usa el servidor, y muestra **EN VIVO · RED LOCAL** cuando va directo. Sirve a un espectador a la vez y va por HTTP plano dentro de tu red.
 
 Limite conocido (solo por el servidor): la subida de la ESP32 por HTTPS es de unas decenas de KB/s; con mucho movimiento llegan ~10 fotos/s. Para mas, hace falta conexion directa en la misma red o menos bytes por foto.
+
+## Memoria de la camara
+
+Cada conexion HTTPS abierta ocupa ~40 KB y la ESP32 tiene poca RAM interna: por eso hay 3 conexiones de subida fijas y las consultas (`/watch`, `/cam/info`, `/want`) cierran su conexion al terminar. Si se abren demasiadas, los envios fallan con `-1`. La linea de estado por serial muestra la memoria libre (`memoria libre ... minima ... bloque ...`); la minima no deberia bajar de ~30 KB.
 
 ## Diagnostico
 
