@@ -3,6 +3,9 @@
 Uso:  python3 server.py   (ffmpeg instalado para generar mp4). No lleva variables de token.
       python3 server.py --reset-admin   genera otro token de administrador (el anterior deja de servir)
 
+La app entra con correo + contrasena + codigo por correo (/auth/*); la cuenta de SMTP_USER es administrador
+y su token de sesion sirve igual que el de administrador.
+
 Todos los tokens viven en cameras.db, solo como hash (cabecera X-Token o ?token=):
   administrador  = se genera en el primer arranque y se imprime UNA vez en el log; ve la pagina,
                    los videos, y crea/borra camaras
@@ -88,6 +91,13 @@ def set_admin():
 def ensure_admin():
     """Primer arranque: crea el token de administrador y lo devuelve. Si ya existe, devuelve None."""
     return None if admin_hash() else set_admin()
+
+
+def is_admin_session(token):
+    """Sesion iniciada con correo+codigo; es administrador la cuenta que envia los correos (SMTP_USER)."""
+    with dblock:
+        row = db.execute("SELECT email FROM sessions WHERE token_hash = ?", (hash_token(token),)).fetchone()
+    return bool(row) and row[0] == os.environ.get("SMTP_USER", "").lower()
 
 
 def load_cameras():
@@ -342,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
     def need(self, role):
         """Devuelve True (administrador) o el id de la camara si el token corresponde al rol; si no, responde 401."""
         got = self.headers.get("X-Token") or parse_qs(urlparse(self.path).query).get("token", [""])[0]
-        if role == "admin" and (h := admin_hash()) and hmac.compare_digest(hash_token(got), h):
+        if role == "admin" and ((h := admin_hash()) and hmac.compare_digest(hash_token(got), h) or is_admin_session(got)):
             return True
         cid = tokens.get(hash_token(got)) if role == "cam" else None
         if cid:
