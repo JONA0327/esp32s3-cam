@@ -1,49 +1,112 @@
-"""Recibe fotos de la camara, guarda videos y los entrega a la app.
+"""Recibe fotos de varias camaras, guarda videos y los entrega a la pagina/app.
 
-Uso:  CAM_TOKEN=un-secreto-largo python3 server.py   (ffmpeg instalado para generar mp4)
+Uso:  CAM_TOKEN=token-de-administrador python3 server.py   (ffmpeg instalado para generar mp4)
 
-POST /frame          la camara envia un JPEG
-GET  /               pagina web (en vivo + grabaciones)
-GET  /live           video en vivo (MJPEG, para <img>)
-GET  /live.jpg       ultima foto
-GET  /videos         lista de videos (JSON); "full-*" = grabacion completa traida de la SD
-GET  /videos/<name>  descarga un video
-POST /frames         la camara envia un lote de fotos
-POST /delete?name=<video>.mp4   borra un video
-POST /request?name=<nombre del evento sin .mp4>   pide la grabacion completa de ese evento
-GET  /alerts, /alerts/<id>.jpg   avisos de lo detectado (personas, vehiculos, animales)
+Dos tipos de token (cabecera X-Token o ?token=):
+  administrador  = CAM_TOKEN: ve la pagina, los videos, y crea/borra camaras
+  camara         = uno por camara, se genera en la pagina y se guarda (como hash) en cameras.db
+
+Camara (token de camara):
+POST /frame, /frames  envia una foto o un lote  |  GET /want, POST /upload?name=  grabacion completa pedida
+
+Administrador:
+GET  /                         pagina web
+GET  /cameras                  lista de camaras (JSON)
+POST /cameras/create?name=X    crea una camara y devuelve su token (solo se ve esta vez)
+POST /cameras/delete?id=N      borra la camara (su token deja de servir; los videos quedan)
+GET  /live?cam=N               video en vivo (MJPEG, para <img>)  |  GET /live.jpg?cam=N  ultima foto
+GET  /videos?cam=N             lista de videos (JSON); "full-*" = grabacion completa traida de la SD
+GET  /videos/<N>/<nombre>      descarga un video
+POST /delete?cam=N&name=<video>.mp4          borra un video
+POST /request?cam=N&name=<evento sin .mp4>   pide la grabacion completa de ese evento
+GET  /alerts, /alerts/<id>.jpg               avisos de lo detectado (cada uno trae "cam")
 POST /alerts/delete?id=<id>, /alerts/clear   quita una alerta o todas
-GET  /status         {"recording": true} mientras se graba un evento
-GET  /want, POST /upload?name=...    los usa la camara
-Todo pide el token: cabecera X-Token o ?token=
+GET  /status                   {"recording": [ids de camaras grabando un evento]}
 """
 import detect
-import collections, hmac, json, os, re, shutil, socket, struct, subprocess, threading, time
+import collections, hashlib, hmac, json, os, re, secrets, shutil, socket, sqlite3, struct, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 TOKEN = os.environ.get("CAM_TOKEN", "")
-DIR = Path(__file__).parent / "videos"
+ROOT = Path(__file__).parent
+DIR = ROOT / "videos"  # videos/<id de camara>/
+ALERTS = ROOT / "alerts"
+DB = Path(os.environ.get("CAM_DB", ROOT / "cameras.db"))
 SEGMENT = int(os.environ.get("SEGMENT", 120))  # segundos maximos por video: un evento largo aparece por partes
 LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.4))  # retraso del video en vivo a cambio de que se vea parejo
-KEEP = int(os.environ.get("KEEP", 288))        # videos guardados (288 x 5 min = 24 h)
+KEEP = int(os.environ.get("KEEP", 288))        # videos guardados por camara
+GAP = 6  # segundos sin fotos = termino el evento
+ONLINE = 15  # segundos desde su ultima peticion para decir que una camara esta en linea
 
-lock = threading.Lock()
-cond = threading.Condition()  # avisa a los espectadores de /live que llego una foto
-frameno = 0
-recent = collections.deque(maxlen=64)  # (numero, ms, jpg) para /live
-wanted = []
 NAME = re.compile(r"\d{8}-\d{6}")
 VIDEO = re.compile(r"(?:full-)?\d{8}-\d{6}(?:_\d+(?:_[pva]+)?)?\.mp4")  # _segundos_letras (p persona, v vehiculo, a animal)
 NAME_REQ = re.compile(r"\d{8}-\d{6}(?:_\d+(?:_[pva]+)?)?")  # inicio y, opcional, duracion y lo detectado
-latest = None
-ALERTS = Path(__file__).parent / "alerts"
-alerts = collections.deque(maxlen=50)  # {id, t, text}, de la mas vieja a la mas nueva
-seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
-GAP = 6  # segundos sin fotos = termino el evento
+
+# ---------------------------------------------------------------- camaras y tokens (SQLite)
+# Solo se guarda el hash del token: si alguien lee la base, no puede hacerse pasar por una camara.
+db = sqlite3.connect(DB, check_same_thread=False)
+db.execute("CREATE TABLE IF NOT EXISTS cameras (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
+           " token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL, last_seen REAL)")
+db.commit()
+dblock = threading.Lock()
+tokens = {}  # hash del token -> id de camara (cache para no consultar la base en cada foto)
+names = {}   # id -> nombre
+heard = {}   # id -> hora de su ultima peticion
+saved = {}   # id -> ultima vez que se guardo last_seen en la base
 
 
+def hash_token(t):
+    return hashlib.sha256(t.encode()).hexdigest()
+
+
+def load_cameras():
+    with dblock:
+        rows = db.execute("SELECT id, name, token_hash, last_seen FROM cameras").fetchall()
+    for cid, name, h, ls in rows:
+        tokens[h], names[cid] = cid, name
+        if ls:
+            heard[cid] = ls
+
+
+def create_camera(name):
+    token = secrets.token_urlsafe(24)
+    h = hash_token(token)
+    with dblock:
+        cid = db.execute("INSERT INTO cameras (name, token_hash, created) VALUES (?, ?, ?)", (name, h, time.time())).lastrowid
+        db.commit()
+    tokens[h], names[cid] = cid, name
+    return cid, token
+
+
+def delete_camera(cid):
+    with dblock:
+        db.execute("DELETE FROM cameras WHERE id = ?", (cid,))
+        db.commit()
+    for h in [h for h, i in tokens.items() if i == cid]:
+        del tokens[h]
+    names.pop(cid, None)
+    heard.pop(cid, None)
+    with camlock:
+        cam = cams.pop(cid, None)
+    if cam:  # cierra el evento que estuviera abierto para no dejar un archivo a medias
+        with cam.lock:
+            if cam.seg:
+                cam.close_segment()
+
+
+def touch(cid):
+    now = time.time()
+    heard[cid] = now
+    if now - saved.get(cid, 0) > 60:  # a la base cada minuto, no en cada foto
+        saved[cid] = now
+        with dblock:
+            db.execute("UPDATE cameras SET last_seen = ? WHERE id = ?", (now, cid))
+            db.commit()
+
+
+# ---------------------------------------------------------------- videos
 def to_mp4(path, fps):
     if not shutil.which("ffmpeg"):
         return  # se queda el .mjpeg
@@ -72,56 +135,85 @@ def records_to_mp4(part):
     to_mp4(mj, (n - 1) * 1000 / (ms1 - ms0) if n > 1 and ms1 > ms0 else 5)
 
 
-def close_segment():
-    global seg
-    path, last, count, ms0, ms1, start = seg
-    seg = None
-    fps = (count - 1) * 1000 / (ms1 - ms0) if ms1 > ms0 else 5
-    # la duracion va en el nombre: la app la manda al pedir la grabacion completa del evento
-    ok = detect.confirmed(start)
-    found = detect.tags(start)  # lo que detecto el modelo en el evento
-    if detect.enabled() and not ok:  # solo hubo movimiento, el modelo no vio nada relevante: falsa alarma
-        path.unlink(missing_ok=True)
-        print("Evento descartado (sin personas, vehiculos ni animales):", path.stem)
-        return
-    path = path.rename(path.with_name(f"{path.stem}_{int(last - start) + 1}{'_' + found if found else ''}.mjpeg"))
-    threading.Thread(target=to_mp4, args=(path, fps)).start()
-    for old in sorted(DIR.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
-        old.unlink(missing_ok=True)
+class Cam:
+    """Todo lo que cambia de una camara a otra: su evento abierto, su vista en vivo, sus pedidos."""
+
+    def __init__(self, cid):
+        self.id = cid
+        self.dir = DIR / str(cid)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.cond = threading.Condition()  # avisa a los espectadores de /live que llego una foto
+        self.frameno = 0
+        self.recent = collections.deque(maxlen=64)  # (numero, ms, jpg) para /live
+        self.latest = None
+        self.wanted = []
+        self.seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
+
+    def close_segment(self):
+        path, last, count, ms0, ms1, start = self.seg
+        self.seg = None
+        event = (self.id, start)
+        fps = (count - 1) * 1000 / (ms1 - ms0) if ms1 > ms0 else 5
+        ok = detect.confirmed(event)
+        found = detect.tags(event)  # lo que detecto el modelo en el evento
+        if detect.enabled() and not ok:  # solo hubo movimiento, el modelo no vio nada relevante: falsa alarma
+            path.unlink(missing_ok=True)
+            print(f"Evento descartado (camara {self.id}, sin personas, vehiculos ni animales):", path.stem)
+            return
+        # la duracion va en el nombre: la app la manda al pedir la grabacion completa del evento
+        path = path.rename(path.with_name(f"{path.stem}_{int(last - start) + 1}{'_' + found if found else ''}.mjpeg"))
+        threading.Thread(target=to_mp4, args=(path, fps)).start()
+        for old in sorted(self.dir.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
+            old.unlink(missing_ok=True)
+
+    # ms = reloj de la camara, da los fps reales aunque las fotos lleguen en rafaga
+    def add_frame(self, jpg, ms):
+        with self.lock:
+            now = time.time()
+            carry = False
+            if self.seg and now - self.seg[5] >= SEGMENT:
+                carry = detect.confirmed((self.id, self.seg[5]))  # el evento sigue: la parte nueva hereda la confirmacion
+                self.close_segment()
+            if not self.seg:
+                name = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + ".mjpeg"
+                self.seg = [self.dir / name, now, 0, ms, ms, now]
+                if carry:
+                    detect.mark((self.id, now))
+            with open(self.seg[0], "ab") as f:
+                f.write(jpg)
+            self.seg[1], self.seg[2], self.seg[4], self.latest = now, self.seg[2] + 1, ms, jpg
+            event = (self.id, self.seg[5])
+        detect.submit(jpg, event)
+        with self.cond:
+            self.frameno += 1
+            self.recent.append((self.frameno, ms, jpg))
+            self.cond.notify_all()
 
 
-# ponytail: una sola camara; ms = reloj de la camara, da los fps reales aunque lleguen en rafaga
-def add_frame(jpg, ms):
-    global latest, seg
-    with lock:
-        now = time.time()
-        carry = False
-        if seg and now - seg[5] >= SEGMENT:
-            carry = detect.confirmed(seg[5])  # el evento sigue: la parte nueva hereda la confirmacion
-            close_segment()
-        if not seg:
-            seg = [DIR / (time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + ".mjpeg"), now, 0, ms, ms, now]
-            if carry:
-                detect.mark(now)
-        with open(seg[0], "ab") as f:
-            f.write(jpg)
-        seg[1], seg[2], seg[4], latest = now, seg[2] + 1, ms, jpg
-        event = seg[5]
-    detect.submit(jpg, event)
-    global frameno
-    with cond:
-        frameno += 1
-        recent.append((frameno, ms, jpg))
-        cond.notify_all()
+cams = {}
+camlock = threading.Lock()
 
 
+def get_cam(cid):
+    with camlock:
+        if cid not in cams:
+            cams[cid] = Cam(cid)
+        return cams[cid]
+
+
+# ---------------------------------------------------------------- alertas
 # ponytail: la lista de alertas vive en memoria (se pierde al reiniciar); guardarla si hace falta historial
-def add_alert(photo, text):
+alock = threading.Lock()
+alerts = collections.deque(maxlen=50)  # {id, t, text, cam}, de la mas vieja a la mas nueva
+
+
+def add_alert(photo, text, cam=0):
     ALERTS.mkdir(exist_ok=True)
     now = time.time()
-    with lock:
+    with alock:
         last = alerts[-1]["id"] if alerts else 0
-        alert = {"id": max(int(now * 1000), last + 1), "t": now, "text": text}  # siempre distinto
+        alert = {"id": max(int(now * 1000), last + 1), "t": now, "text": text, "cam": cam}  # id siempre distinto
         if len(alerts) == alerts.maxlen:
             (ALERTS / f"{alerts[0]['id']}.jpg").unlink(missing_ok=True)
         alerts.append(alert)
@@ -134,14 +226,16 @@ detect.notify = add_alert
 def watchdog():
     while True:
         time.sleep(3)
-        try:
-            with lock:
-                if seg and time.time() - seg[1] > GAP:
-                    close_segment()
-        except Exception as e:  # que un error no deje de cerrar eventos
-            print("Error al cerrar el evento:", e)
+        for cam in list(cams.values()):
+            try:
+                with cam.lock:
+                    if cam.seg and time.time() - cam.seg[1] > GAP:
+                        cam.close_segment()
+            except Exception as e:  # que un error no deje de cerrar eventos
+                print("Error al cerrar el evento:", e)
 
 
+# ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -153,56 +247,54 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def authorized(self):
+    def need(self, role):
+        """Devuelve True (administrador) o el id de la camara si el token corresponde al rol; si no, responde 401."""
         got = self.headers.get("X-Token") or parse_qs(urlparse(self.path).query).get("token", [""])[0]
-        if hmac.compare_digest(got.encode(), TOKEN.encode()):
+        if role == "admin" and TOKEN and hmac.compare_digest(got.encode(), TOKEN.encode()):
             return True
+        cid = tokens.get(hash_token(got)) if role == "cam" else None
+        if cid:
+            touch(cid)
+            return cid
         self.close_connection = True
         self.reply(401)
-        return False
+        return None
+
+    def json(self, obj):
+        self.reply(200, json.dumps(obj).encode(), "application/json")
+
+    @staticmethod
+    def cam_id(qs):
+        c = qs.get("cam", [""])[0]
+        return int(c) if c.isdigit() and int(c) in names else None
 
     def do_POST(self):
-        if not self.authorized():
+        url = urlparse(self.path)
+        who = self.need("cam" if url.path in ("/frame", "/frames", "/upload") else "admin")
+        if not who:
             return
         size = int(self.headers.get("Content-Length") or 0)
-        url = urlparse(self.path)
-        name = parse_qs(url.query).get("name", [""])[0]
+        qs = parse_qs(url.query)
+        name = qs.get("name", [""])[0]
         if url.path == "/frame" and 0 < size <= 1_000_000:
             jpg = self.rfile.read(size)
             if not jpg.startswith(b"\xff\xd8"):
                 return self.reply(400)
-            add_frame(jpg, int(self.headers.get("X-Ms") or 0))
+            get_cam(who).add_frame(jpg, int(self.headers.get("X-Ms") or 0))
             return self.reply(200)
         if url.path == "/frames" and 0 < size <= 2_000_000:  # lote: [largo u32][ms u32][jpeg]...
             body = self.rfile.read(size)
-            off = 0
+            cam, off = get_cam(who), 0
             while off + 8 <= len(body):
                 n, ms = struct.unpack_from("<II", body, off)
                 jpg = body[off + 8:off + 8 + n]
                 if len(jpg) != n or not jpg.startswith(b"\xff\xd8"):
                     return self.reply(400)
-                add_frame(jpg, ms)
+                cam.add_frame(jpg, ms)
                 off += 8 + n
             return self.reply(200)
-        if url.path == "/delete" and VIDEO.fullmatch(name):
-            (DIR / name).unlink(missing_ok=True)
-            return self.reply(200)
-        if url.path == "/alerts/delete" or url.path == "/alerts/clear":
-            ident = parse_qs(url.query).get("id", [""])[0]
-            with lock:
-                gone = [a for a in alerts if url.path == "/alerts/clear" or str(a["id"]) == ident]
-                for a in gone:
-                    alerts.remove(a)
-            for a in gone:
-                (ALERTS / f"{a['id']}.jpg").unlink(missing_ok=True)
-            return self.reply(200)
-        if url.path == "/request" and NAME_REQ.fullmatch(name):
-            with lock:
-                if name not in wanted:
-                    wanted.append(name)
-            return self.reply(200)
         if url.path == "/upload" and NAME.fullmatch(name) and 0 < size <= 1 << 30:
-            part = DIR / f"full-{name}.part"
+            part = get_cam(who).dir / f"full-{name}.part"
             left = size
             with open(part, "wb") as f:
                 while left:
@@ -217,30 +309,70 @@ class Handler(BaseHTTPRequestHandler):
                 return
             threading.Thread(target=records_to_mp4, args=(part,)).start()
             return self.reply(200)
+        if url.path == "/cameras/create" and 1 <= len(name.strip()) <= 40:
+            cid, token = create_camera(name.strip())
+            return self.json({"id": cid, "name": name.strip(), "token": token})
+        if url.path == "/cameras/delete" and qs.get("id", [""])[0].isdigit():
+            delete_camera(int(qs["id"][0]))
+            return self.reply(200)
+        cid = self.cam_id(qs)
+        if url.path == "/delete" and cid and VIDEO.fullmatch(name):
+            (DIR / str(cid) / name).unlink(missing_ok=True)
+            return self.reply(200)
+        if url.path == "/request" and cid and NAME_REQ.fullmatch(name):
+            cam = get_cam(cid)
+            with cam.lock:
+                if name not in cam.wanted:
+                    cam.wanted.append(name)
+            return self.reply(200)
+        if url.path in ("/alerts/delete", "/alerts/clear"):
+            ident = qs.get("id", [""])[0]
+            with alock:
+                gone = [a for a in alerts if url.path == "/alerts/clear" or str(a["id"]) == ident]
+                for a in gone:
+                    alerts.remove(a)
+            for a in gone:
+                (ALERTS / f"{a['id']}.jpg").unlink(missing_ok=True)
+            return self.reply(200)
         self.close_connection = True
         self.reply(400)
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path, qs = url.path, parse_qs(url.query)
         if path == "/":  # la pagina no lleva datos; los pide con el token
-            return self.reply(200, (Path(__file__).parent / "index.html").read_bytes(), "text/html; charset=utf-8")
-        if not self.authorized():
+            return self.reply(200, (ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/want":  # la camara pregunta si pidieron la grabacion completa de un evento
+            cid = self.need("cam")
+            if not cid:
+                return
+            cam = get_cam(cid)
+            with cam.lock:
+                name = cam.wanted.pop(0) if cam.wanted else ""
+            return self.reply(200, name.encode())
+        if not self.need("admin"):
             return
-        if path == "/live":  # video en vivo: cada foto se empuja apenas llega
+        if path == "/cameras":
+            now = time.time()
+            return self.json([{"id": i, "name": n, "last_seen": heard.get(i), "online": now - heard.get(i, 0) < ONLINE}
+                              for i, n in sorted(names.items())])
+        cid = self.cam_id(qs)
+        if path == "/live" and cid:  # video en vivo: cada foto se empuja apenas llega
+            cam = get_cam(cid)
             self.close_connection = True
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # sin juntar fotos en un paquete
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            with cond:
-                seen = frameno
+            with cam.cond:
+                seen = cam.frameno
             offset = None  # hora del servidor - hora de la camara; ordena las fotos a su ritmo real
             try:
                 while True:
-                    with cond:
-                        cond.wait_for(lambda: frameno != seen, 15)
-                        todo = [f for f in recent if f[0] > seen][-40:]
+                    with cam.cond:
+                        cam.cond.wait_for(lambda: cam.frameno != seen, 15)
+                        todo = [f for f in cam.recent if f[0] > seen][-40:]
                     if not todo:
                         continue
                     seen = todo[-1][0]
@@ -252,42 +384,41 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
             except OSError:
                 return
-        if path == "/live.jpg" and latest:
-            return self.reply(200, latest, "image/jpeg")
-        if path == "/status":  # la pagina avisa si hay un evento grabandose
-            with lock:
-                rec = bool(seg and time.time() - seg[1] < GAP and (not detect.enabled() or detect.confirmed(seg[5])))
-            return self.reply(200, json.dumps({"recording": rec}).encode(), "application/json")
+        if path == "/live.jpg" and cid and get_cam(cid).latest:
+            return self.reply(200, get_cam(cid).latest, "image/jpeg")
+        if path == "/status":  # la pagina avisa que camaras estan grabando un evento
+            rec = []
+            for cam in list(cams.values()):
+                with cam.lock:
+                    if cam.seg and time.time() - cam.seg[1] < GAP and (not detect.enabled() or detect.confirmed((cam.id, cam.seg[5]))):
+                        rec.append(cam.id)
+            return self.json({"recording": rec})
         if path == "/alerts":
-            with lock:
-                body = json.dumps(list(alerts)[::-1]).encode()  # la mas nueva primero
-            return self.reply(200, body, "application/json")
+            with alock:
+                return self.json(list(alerts)[::-1])  # la mas nueva primero
         m = re.fullmatch(r"/alerts/(\d+)\.jpg", path)
         if m and any(a["id"] == int(m[1]) for a in alerts):
             return self.reply(200, (ALERTS / f"{m[1]}.jpg").read_bytes(), "image/jpeg")
-        if path == "/want":
-            with lock:
-                name = wanted.pop(0) if wanted else ""
-            return self.reply(200, name.encode())
-        if path == "/videos":
-            names = sorted(p.name for p in DIR.glob("*.mp4"))
-            return self.reply(200, json.dumps(names).encode(), "application/json")
-        m = re.fullmatch(r"/videos/((?:full-)?\d{8}-\d{6}(?:_\d+(?:_[pva]+)?)?\.mp4)", path)
-        if m and (DIR / m[1]).is_file():
+        if path == "/videos" and cid:
+            return self.json(sorted(p.name for p in (DIR / str(cid)).glob("*.mp4")))
+        m = re.fullmatch(r"/videos/(\d+)/((?:full-)?\d{8}-\d{6}(?:_\d+(?:_[pva]+)?)?\.mp4)", path)
+        if m and (DIR / m[1] / m[2]).is_file():
             # ponytail: sin Range; para adelantar video o iOS, servir la carpeta con Caddy/nginx
-            return self.reply(200, (DIR / m[1]).read_bytes(), "video/mp4")
+            return self.reply(200, (DIR / m[1] / m[2]).read_bytes(), "video/mp4")
         self.reply(404)
 
     def log_message(self, fmt, *args):
         pass
 
 
+load_cameras()
+
 if __name__ == "__main__":
     if len(TOKEN) < 12:
-        raise SystemExit("Define CAM_TOKEN con 12 caracteres o mas")
+        raise SystemExit("Define CAM_TOKEN (token de administrador) con 12 caracteres o mas")
     DIR.mkdir(exist_ok=True)
     port = int(os.environ.get("PORT", 8000))
     threading.Thread(target=watchdog, daemon=True).start()
     detect.start()
-    print(f"Escuchando en el puerto {port}")
+    print(f"Escuchando en el puerto {port}; {len(names)} camara(s) registrada(s)")
     ThreadingHTTPServer(("", port), Handler).serve_forever()

@@ -7,3 +7,4 @@ include/secrets.h
 server/videos/
 server/alerts/
 *.pt
+server/cameras.db*

@@ -1,4 +1,4 @@
-"""Decide si un evento es real: busca personas, vehiculos y animales en sus fotos y llama a notify(foto, texto).
+"""Decide si un evento es real: busca personas, vehiculos y animales en sus fotos y llama a notify(foto, texto, camara).
 
 Un evento solo cuenta si el modelo lo confirma (el servidor descarta los que no). Reglas contra falsas alarmas:
 - personas y animales: deben verse en DETECT_HITS fotos analizadas (2), o una sola si el modelo esta muy seguro (DETECT_STRONG)
@@ -33,9 +33,9 @@ CLASSES = {
 
 _q = queue.Queue(maxsize=1)
 _enabled = False
-_last_submit = 0.0
+_last_submit = {}  # camara -> hora de la ultima foto analizada
 _events = {}   # evento -> {ok, hits, seen, refs, letters}
-_alerted = {}  # letra -> hora del ultimo aviso
+_alerted = {}  # (camara, letra) -> hora del ultimo aviso
 
 
 def _state(event):
@@ -56,20 +56,25 @@ def mark(event):
     _state(event)["ok"] = True
 
 
-def notify(photo, text):
+def notify(photo, text, cam=0):
     """Lo reemplaza el servidor para guardar la alerta en el portal; solo imprime si se usa suelto."""
     print("ALERTA:", text)
 
 
+def _cam(event):
+    """El evento es (camara, inicio) cuando viene del servidor; cualquier otra cosa cuenta como la camara 0."""
+    return event[0] if isinstance(event, tuple) else 0
+
+
 def submit(jpg, event):
     """Manda una foto a analizar (maximo una cada EVERY segundos; si el modelo va atrasado, se descarta)."""
-    global _last_submit
     now = time.time()
-    if not _enabled or now - _last_submit < EVERY:
+    cam = _cam(event)
+    if not _enabled or now - _last_submit.get(cam, 0) < EVERY:
         return
     try:
         _q.put_nowait((jpg, event))
-        _last_submit = now
+        _last_submit[cam] = now
     except queue.Full:
         pass
 
@@ -122,16 +127,16 @@ def analyze(model, jpg, event):
         return
 
     now = time.time()
-    new = [n for n in real if now - st["seen"].get(n, -1e9) > REAPPEAR and now - _alerted.get(CLASSES[n][1], -1e9) >= COOLDOWN]
+    new = [n for n in real if now - st["seen"].get(n, -1e9) > REAPPEAR and now - _alerted.get((_cam(event), CLASSES[n][1]), -1e9) >= COOLDOWN]
     st["seen"].update({n: now for n in real})
     if not new:
         return
     for n in new:
-        _alerted[CLASSES[n][1]] = now
+        _alerted[(_cam(event), CLASSES[n][1])] = now
     buf = io.BytesIO()
     Image.fromarray(res.plot()[..., ::-1]).save(buf, "JPEG")  # foto con los recuadros
     lo_visto = ", ".join(f"{CLASSES[n][0]}{f' ×{count[n][0]}' if count[n][0] > 1 else ''} ({count[n][1] * 100:.0f} %)" for n in new)
-    notify(buf.getvalue(), f"Detectado: {lo_visto}")
+    notify(buf.getvalue(), f"Detectado: {lo_visto}", _cam(event))
 
 
 def _worker():
