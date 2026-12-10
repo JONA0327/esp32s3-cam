@@ -1,10 +1,12 @@
 """Recibe fotos de varias camaras, guarda videos y los entrega a la pagina/app.
 
-Uso:  CAM_TOKEN=token-de-administrador python3 server.py   (ffmpeg instalado para generar mp4)
+Uso:  python3 server.py   (ffmpeg instalado para generar mp4). No lleva variables de token.
+      python3 server.py --reset-admin   genera otro token de administrador (el anterior deja de servir)
 
-Dos tipos de token (cabecera X-Token o ?token=):
-  administrador  = CAM_TOKEN: ve la pagina, los videos, y crea/borra camaras
-  camara         = uno por camara, se genera en la pagina y se guarda (como hash) en cameras.db
+Todos los tokens viven en cameras.db, solo como hash (cabecera X-Token o ?token=):
+  administrador  = se genera en el primer arranque y se imprime UNA vez en el log; ve la pagina,
+                   los videos, y crea/borra camaras
+  camara         = uno por camara, se genera en la pagina
 
 Camara (token de camara):
 POST /frame, /frames  envia una foto o un lote  |  GET /want, POST /upload?name=  grabacion completa pedida
@@ -24,12 +26,11 @@ POST /alerts/delete?id=<id>, /alerts/clear   quita una alerta o todas
 GET  /status                   {"recording": [ids de camaras grabando un evento]}
 """
 import detect
-import collections, hashlib, hmac, json, os, re, secrets, shutil, socket, sqlite3, struct, subprocess, threading, time
+import collections, hashlib, hmac, json, os, re, secrets, shutil, socket, sqlite3, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-TOKEN = os.environ.get("CAM_TOKEN", "")
 ROOT = Path(__file__).parent
 DIR = ROOT / "videos"  # videos/<id de camara>/
 ALERTS = ROOT / "alerts"
@@ -49,6 +50,7 @@ NAME_REQ = re.compile(r"\d{8}-\d{6}(?:_\d+(?:_[pva]+)?)?")  # inicio y, opcional
 db = sqlite3.connect(DB, check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS cameras (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
            " token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL, last_seen REAL)")
+db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 db.commit()
 dblock = threading.Lock()
 tokens = {}  # hash del token -> id de camara (cache para no consultar la base en cada foto)
@@ -59,6 +61,26 @@ saved = {}   # id -> ultima vez que se guardo last_seen en la base
 
 def hash_token(t):
     return hashlib.sha256(t.encode()).hexdigest()
+
+
+def admin_hash():
+    with dblock:
+        row = db.execute("SELECT value FROM settings WHERE key = 'admin'").fetchone()
+    return row[0] if row else None
+
+
+def set_admin():
+    """Genera un token de administrador nuevo (reemplaza al anterior) y lo devuelve; en la base solo queda el hash."""
+    token = secrets.token_urlsafe(24)
+    with dblock:
+        db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin', ?)", (hash_token(token),))
+        db.commit()
+    return token
+
+
+def ensure_admin():
+    """Primer arranque: crea el token de administrador y lo devuelve. Si ya existe, devuelve None."""
+    return None if admin_hash() else set_admin()
 
 
 def load_cameras():
@@ -250,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
     def need(self, role):
         """Devuelve True (administrador) o el id de la camara si el token corresponde al rol; si no, responde 401."""
         got = self.headers.get("X-Token") or parse_qs(urlparse(self.path).query).get("token", [""])[0]
-        if role == "admin" and TOKEN and hmac.compare_digest(got.encode(), TOKEN.encode()):
+        if role == "admin" and (h := admin_hash()) and hmac.compare_digest(hash_token(got), h):
             return True
         cid = tokens.get(hash_token(got)) if role == "cam" else None
         if cid:
@@ -414,11 +436,14 @@ class Handler(BaseHTTPRequestHandler):
 load_cameras()
 
 if __name__ == "__main__":
-    if len(TOKEN) < 12:
-        raise SystemExit("Define CAM_TOKEN (token de administrador) con 12 caracteres o mas")
+    if "--reset-admin" in sys.argv:
+        print("Nuevo token de administrador (el anterior ya no sirve):", set_admin())
+        raise SystemExit(0)
+    if first := ensure_admin():  # flush: bajo systemd la salida se retiene si no
+        print("=" * 60, "\nTOKEN DE ADMINISTRADOR (solo se muestra esta vez, guardalo):\n" + first, "\n" + "=" * 60, flush=True)
     DIR.mkdir(exist_ok=True)
     port = int(os.environ.get("PORT", 8000))
     threading.Thread(target=watchdog, daemon=True).start()
     detect.start()
-    print(f"Escuchando en el puerto {port}; {len(names)} camara(s) registrada(s)")
+    print(f"Escuchando en el puerto {port}; {len(names)} camara(s) registrada(s)", flush=True)
     ThreadingHTTPServer(("", port), Handler).serve_forever()

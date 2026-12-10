@@ -28,7 +28,7 @@
 <p>Nueva cámara: <input id="newname" maxlength="40" placeholder="Nombre (ej. Entrada)" style="margin-left:0"><button id="create">Crear y generar token</button></p>
 <div id="newtoken" hidden></div>
 <script>
-let token = localStorage.token || prompt("Token de administrador");
+let token = localStorage.token || prompt("Token de administrador (el primer arranque lo imprime en el log del servidor)");
 localStorage.token = token;
 const q = "token=" + encodeURIComponent(token);
 const $ = id => document.getElementById(id);
