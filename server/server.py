@@ -26,12 +26,16 @@ POST /alerts/delete?id=<id>, /alerts/clear   quita una alerta o todas
 GET  /status                   {"recording": [ids de camaras grabando un evento]}
 """
 import detect
-import collections, hashlib, hmac, json, os, re, secrets, shutil, socket, sqlite3, struct, subprocess, sys, threading, time
+import collections, hashlib, hmac, json, os, re, secrets, shutil, smtplib, socket, sqlite3, struct, subprocess, sys, threading, time
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).parent
+for _l in (ROOT / ".env").read_text().splitlines() if (ROOT / ".env").exists() else []:  # SMTP_USER=... / SMTP_PASS=...
+    if "=" in _l and not _l.startswith("#"):
+        os.environ.setdefault(*_l.split("=", 1))
 DIR = ROOT / "videos"  # videos/<id de camara>/
 ALERTS = ROOT / "alerts"
 DB = Path(os.environ.get("CAM_DB", ROOT / "cameras.db"))
@@ -51,6 +55,9 @@ db = sqlite3.connect(DB, check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS cameras (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
            " token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL, last_seen REAL)")
 db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+db.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, pw TEXT NOT NULL,"
+           " code TEXT, code_exp REAL, tries INTEGER NOT NULL DEFAULT 0)")
+db.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, created REAL NOT NULL)")
 db.commit()
 dblock = threading.Lock()
 tokens = {}  # hash del token -> id de camara (cache para no consultar la base en cada foto)
@@ -126,6 +133,69 @@ def touch(cid):
         with dblock:
             db.execute("UPDATE cameras SET last_seen = ? WHERE id = ?", (now, cid))
             db.commit()
+
+
+# ---------------------------------------------------------------- usuarios de la app (registro, login + codigo por correo)
+CODE_TTL, CODE_TRIES = 600, 5  # el codigo vale 10 min y se anula tras 5 intentos fallidos
+EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def pw_hash(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    return salt + ":" + hashlib.scrypt(password.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
+
+
+def send_code(email, code):
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = "Tu codigo de verificacion ProjectCam", os.environ["SMTP_USER"], email
+    msg.set_content(f"Tu codigo es {code}. Vale {CODE_TTL // 60} minutos. Si no fuiste tu, ignora este correo.")
+    # ponytail: envio sincrono por peticion; cola/hilo si Gmail tarda o hay mucho trafico
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as s:
+        s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASS"])
+        s.send_message(msg)
+
+
+def register_user(name, email, password):
+    with dblock:
+        if db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            return False
+        db.execute("INSERT INTO users (email, name, pw) VALUES (?, ?, ?)", (email, name, pw_hash(password)))
+        db.commit()
+    return True
+
+
+def start_login(email, password):
+    """Si el correo y la contrasena son validos, manda un codigo al correo. Devuelve True/False."""
+    with dblock:
+        row = db.execute("SELECT pw FROM users WHERE email = ?", (email,)).fetchone()
+    salt = row[0].split(":")[0] if row else "x"
+    ok = hmac.compare_digest(pw_hash(password, salt), row[0] if row else "")  # mismo costo exista o no el usuario
+    if not ok:
+        return False
+    code = f"{secrets.randbelow(10**6):06d}"
+    with dblock:
+        db.execute("UPDATE users SET code = ?, code_exp = ?, tries = 0 WHERE email = ?",
+                   (hash_token(code), time.time() + CODE_TTL, email))
+        db.commit()
+    send_code(email, code)
+    return True
+
+
+def finish_login(email, code):
+    """Valida el codigo y devuelve un token de sesion (solo su hash queda en la base), o None."""
+    with dblock:
+        row = db.execute("SELECT code, code_exp, tries FROM users WHERE email = ?", (email,)).fetchone()
+        if not row or not row[0] or row[1] < time.time() or row[2] >= CODE_TRIES:
+            return None
+        if not hmac.compare_digest(hash_token(code), row[0]):
+            db.execute("UPDATE users SET tries = tries + 1 WHERE email = ?", (email,))
+            db.commit()
+            return None
+        token = secrets.token_urlsafe(24)
+        db.execute("UPDATE users SET code = NULL WHERE email = ?", (email,))  # un codigo sirve una sola vez
+        db.execute("INSERT INTO sessions (token_hash, email, created) VALUES (?, ?, ?)", (hash_token(token), email, time.time()))
+        db.commit()
+    return token
 
 
 # ---------------------------------------------------------------- videos
@@ -290,8 +360,33 @@ class Handler(BaseHTTPRequestHandler):
         c = qs.get("cam", [""])[0]
         return int(c) if c.isdigit() and int(c) in names else None
 
+    def auth(self, path):
+        """Rutas publicas de la app: registro, login (manda codigo) y verificacion del codigo."""
+        size = int(self.headers.get("Content-Length") or 0)
+        try:
+            b = json.loads(self.rfile.read(size)) if 0 < size <= 4096 else {}
+            email, password = str(b.get("email", "")).strip().lower(), str(b.get("password", ""))
+            if not EMAIL.fullmatch(email):
+                return self.reply(400)
+            if path == "/auth/register":
+                name = str(b.get("name", "")).strip()[:60]
+                if not name or len(password) < 8:
+                    return self.reply(400)
+                return self.reply(200 if register_user(name, email, password) else 409)
+            if path == "/auth/login":
+                return self.reply(200 if start_login(email, password) else 401)
+            token = finish_login(email, str(b.get("code", "")))
+            return self.json({"token": token}) if token else self.reply(401)
+        except (ValueError, AttributeError):
+            return self.reply(400)
+        except (smtplib.SMTPException, OSError, KeyError) as e:  # sin SMTP configurado o Gmail rechazo
+            print("Error al enviar el correo:", e, flush=True)
+            return self.reply(502)
+
     def do_POST(self):
         url = urlparse(self.path)
+        if url.path in ("/auth/register", "/auth/login", "/auth/verify"):
+            return self.auth(url.path)
         who = self.need("cam" if url.path in ("/frame", "/frames", "/upload") else "admin")
         if not who:
             return

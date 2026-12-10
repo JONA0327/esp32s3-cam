@@ -8,3 +8,5 @@ server/videos/
 server/alerts/
 *.pt
 server/cameras.db*
+server/.env
+__pycache__/
