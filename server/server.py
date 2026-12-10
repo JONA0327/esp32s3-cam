@@ -45,7 +45,8 @@ DIR = ROOT / "videos"  # videos/<id de camara>/
 ALERTS = ROOT / "alerts"
 DB = Path(os.environ.get("CAM_DB", ROOT / "cameras.db"))
 SEGMENT = int(os.environ.get("SEGMENT", 120))  # segundos maximos por video: un evento largo aparece por partes
-LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.4))  # retraso del video en vivo a cambio de que se vea parejo
+LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.5))  # retraso minimo del video en vivo
+LIVE_MAX = float(os.environ.get("LIVE_MAX", 2.0))      # tope al que sube solo el retraso si la red se atrasa
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados por camara
 GAP = 6  # segundos sin fotos = termino el evento
 ONLINE = 15  # segundos desde su ultima peticion para decir que una camara esta en linea
@@ -583,6 +584,8 @@ class Handler(BaseHTTPRequestHandler):
             with cam.cond:
                 seen = cam.frameno
             offset = None  # hora del servidor - hora de la camara; ordena las fotos a su ritmo real
+            skipped = 0  # fotos viejas seguidas que se saltaron; si son muchas, se vuelve a anclar el reloj
+            delay = LIVE_DELAY  # margen de este espectador: sube si la red se atrasa y baja poco a poco al minimo
             try:
                 while True:
                     with cam.cond:
@@ -593,8 +596,20 @@ class Handler(BaseHTTPRequestHandler):
                     seen = todo[-1][0]
                     for _, ms, jpg in todo:
                         now = time.time()
-                        if offset is None or not now - 0.5 < offset + ms / 1000 < now + LIVE_DELAY + 1:
-                            offset = now + LIVE_DELAY - ms / 1000  # primera foto, corte largo o nuevo evento
+                        due = offset + ms / 1000 if offset is not None else 0
+                        if offset is None or due > now + delay + 1:
+                            offset = now + delay - ms / 1000  # primera foto, corte largo o nuevo evento
+                            skipped = 0
+                        elif due < now - 0.5 and skipped < 45:  # foto vieja (la red se atoro y las solto juntas): se salta para alcanzar el vivo
+                            skipped += 1
+                            continue
+                        elif due < now - 0.1:  # atraso chico: se agranda el margen para que no se repita
+                            delay = min(delay + now - due, LIVE_MAX)
+                            offset = now + delay - ms / 1000
+                            skipped = 0
+                        else:
+                            skipped = 0
+                            delay = max(LIVE_DELAY, delay - 0.008)  # ~0.12 s menos por segundo mientras todo va bien
                         time.sleep(max(0, offset + ms / 1000 - now))
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
             except OSError:
