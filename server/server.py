@@ -14,6 +14,10 @@ Todos los tokens viven en cameras.db, solo como hash (cabecera X-Token o ?token=
 Camara (token de camara):
 POST /frame, /frames  envia una foto o un lote  |  GET /want, POST /upload?name=  grabacion completa pedida
 
+Emparejar (sin token escrito en la camara):
+POST /pair/start   la camara pide un codigo  |  GET /pair/poll?code=  recibe su token cuando la reclaman
+POST /pair/claim?code=X&name=Y   (administrador) reclama el codigo, crea la camara
+
 Administrador:
 GET  /                         pagina web
 GET  /cameras                  lista de camaras (JSON)
@@ -208,6 +212,47 @@ def finish_login(email, code):
     return token
 
 
+# ---------------------------------------------------------------- emparejar camaras sin token escrito
+# La camara pide un codigo, lo muestra, y la app (administrador) lo reclama; la camara recibe su token una sola vez.
+PAIR_TTL = 600
+pairs = {}  # codigo -> {"exp": hora, "name": None|str, "token": None|str}
+plock = threading.Lock()
+
+
+def pair_start():
+    now = time.time()
+    with plock:
+        for c in [c for c, p in pairs.items() if p["exp"] < now]:
+            del pairs[c]
+        if len(pairs) >= 50:  # ponytail: tope contra spam desde internet; limitar por IP si hace falta
+            return None
+        code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
+        pairs[code] = {"exp": now + PAIR_TTL, "token": None}
+    return code
+
+
+def pair_poll(code):
+    """404 vencido/desconocido, 204 esperando, 200 + token (una sola vez)."""
+    with plock:
+        p = pairs.get(code)
+        if not p or p["exp"] < time.time():
+            pairs.pop(code, None)
+            return 404, b""
+        if not p["token"]:
+            return 204, b""
+        del pairs[code]
+        return 200, p["token"].encode()
+
+
+def pair_claim(code, name):
+    with plock:
+        p = pairs.get(code.upper())
+        if not p or p["exp"] < time.time() or p["token"]:
+            return None
+        cid, p["token"] = create_camera(name)
+        return cid
+
+
 # ---------------------------------------------------------------- videos
 def to_mp4(path, fps):
     if not shutil.which("ffmpeg"):
@@ -397,6 +442,9 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path in ("/auth/register", "/auth/login", "/auth/verify"):
             return self.auth(url.path)
+        if url.path == "/pair/start":  # la camara pide su codigo
+            code = pair_start()
+            return self.reply(200, code.encode()) if code else self.reply(503)
         who = self.need("cam" if url.path in ("/frame", "/frames", "/upload") else "admin")
         if not who:
             return
@@ -436,6 +484,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             threading.Thread(target=records_to_mp4, args=(part,)).start()
             return self.reply(200)
+        if url.path == "/pair/claim" and (cid := pair_claim(qs.get("code", [""])[0], name.strip()[:40] or "Camara")):
+            return self.json({"id": cid, "name": name.strip()[:40] or "Camara"})
+        if url.path == "/pair/claim":
+            return self.reply(404)
         if url.path == "/cameras/create" and 1 <= len(name.strip()) <= 40:
             cid, token = create_camera(name.strip())
             return self.json({"id": cid, "name": name.strip(), "token": token})
@@ -469,6 +521,9 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = url.path, parse_qs(url.query)
         if path == "/":  # la pagina no lleva datos; los pide con el token
             return self.reply(200, (ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/pair/poll":  # la camara pregunta si ya la reclamaron
+            code, body = pair_poll(qs.get("code", [""])[0])
+            return self.reply(code, body)
         if path == "/want":  # la camara pregunta si pidieron la grabacion completa de un evento
             cid = self.need("cam")
             if not cid:

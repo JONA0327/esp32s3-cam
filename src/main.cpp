@@ -8,7 +8,10 @@
 #include <time.h>
 #include <vector>
 #include <algorithm>
-#include "secrets.h"  // WIFI_SSID, WIFI_PASS, SERVER_URL, CAM_TOKEN
+#include <Preferences.h>
+#include "secrets.h"  // WIFI_SSID, WIFI_PASS, SERVER_URL (el token ya no va aqui: se recibe al emparejar)
+
+String camToken;  // se guarda en la memoria NVS al emparejar con la app
 
 const uint32_t FRAME_MS = 66;       // objetivo 15 fotos por segundo (si la red no alcanza, va mas lento)
 const uint32_t HANG_MS = 20000;     // sigue enviando tantos ms despues del ultimo movimiento
@@ -138,8 +141,16 @@ void uploadTask(void *) {
     if (WiFi.status() != WL_CONNECTED || !sdOk) continue;
     HTTPClient h;
     h.begin(secureUp, String(SERVER_URL) + "/want");
-    h.addHeader("X-Token", CAM_TOKEN);
-    String want = h.GET() == 200 ? h.getString() : "";  // "AAAAMMDD-HHMMSS_<segundos>"
+    h.addHeader("X-Token", camToken);
+    int wc = h.GET();
+    if (wc == 401) {  // la borraron en la app: vuelve a pedir emparejamiento
+      Preferences pr;
+      pr.begin("cam", false);
+      pr.remove("token");
+      pr.end();
+      ESP.restart();
+    }
+    String want = wc == 200 ? h.getString() : "";  // "AAAAMMDD-HHMMSS_<segundos>"
     h.end();
     if (want.length() < 15) continue;
     String start = want.substring(0, 15);
@@ -173,7 +184,7 @@ void uploadTask(void *) {
     if (!secureUp.connect(host.c_str(), 443)) continue;
     secureUp.setNoDelay(true);
     secureUp.printf("POST /upload?name=%s HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nContent-Length: %u\r\n\r\n",
-                    start.c_str(), host.c_str(), CAM_TOKEN, (unsigned)total);
+                    start.c_str(), host.c_str(), camToken.c_str(), (unsigned)total);
     uint8_t *buf = (uint8_t *)malloc(16384);
     bool ok = buf != nullptr;
     for (auto &r : ranges) {
@@ -257,7 +268,7 @@ int postBatch(WiFiClientSecure &sc, const Batch &b) {
     sc.setNoDelay(true);
   }
   sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
-            host.c_str(), CAM_TOKEN, (unsigned)b.len);
+            host.c_str(), camToken.c_str(), (unsigned)b.len);
   if (sc.write(b.buf, b.len) != b.len) {
     sc.stop();
     return -2;
@@ -320,6 +331,42 @@ void flushRing() {
 uint32_t lastMotion = 0;
 bool active = false;
 
+// Sin token guardado: pide un codigo al servidor, lo muestra por serial y espera a que la app lo reclame.
+void pairCamera() {
+  WiFiClientSecure sc;
+  sc.setInsecure();
+  while (WiFi.status() != WL_CONNECTED) delay(500);
+  for (;;) {
+    HTTPClient h;
+    h.begin(sc, String(SERVER_URL) + "/pair/start");
+    String code = h.POST("") == 200 ? h.getString() : "";
+    h.end();
+    if (code.length() != 8) {
+      delay(5000);
+      continue;
+    }
+    Serial.printf("\n=== CODIGO DE EMPAREJAMIENTO: %s  (escribelo en la app, vale 10 min) ===\n", code.c_str());
+    for (int i = 0; i < 200; i++) {
+      delay(3000);
+      HTTPClient p;
+      p.begin(sc, String(SERVER_URL) + "/pair/poll?code=" + code);
+      int r = p.GET();
+      String body = r == 200 ? p.getString() : "";
+      p.end();
+      if (body.length() > 10) {
+        camToken = body;
+        Preferences pr;
+        pr.begin("cam", false);
+        pr.putString("token", camToken);
+        pr.end();
+        Serial.println("Camara emparejada");
+        return;
+      }
+      if (r == 404) break;  // vencio: pide otro codigo
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
 
@@ -368,6 +415,11 @@ void setup() {
   WiFi.setSleep(false);  // sin ahorro de energia: mas velocidad y menos retardo
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  Preferences pr;
+  pr.begin("cam", true);
+  camToken = pr.getString("token", "");
+  pr.end();
+  if (camToken.isEmpty()) pairCamera();
   configTime(0, 0, "pool.ntp.org");
   mux = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
