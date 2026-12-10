@@ -240,7 +240,7 @@ const size_t BATCH_CAP = 64000;  // ~6 fotos: lotes chicos = la cola se vacia y 
 struct Batch { uint8_t *buf; size_t len; int n; bool live; bool hasSeq; uint32_t seq; int tries; };  // live = solo fotos para el video en vivo (no son un evento)
 volatile bool watched = false;  // el servidor avisa que alguien esta mirando esta camara
 Batch pending = {};
-const int SEND_CONNS = 3;  // conexiones de subida en paralelo
+const int SEND_CONNS = 2;  // conexiones de subida en paralelo (cada TLS abierta ocupa ~40 KB; con 3 la RAM se agotaba en los eventos)
 const int QN = 4;  // tope de atraso: ~4 lotes (poco mas de 1 s de video); lo mas viejo se tira  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
 Batch ready[QN];
 int readyN = 0;
@@ -454,7 +454,7 @@ void lanTask(void *) {
   }
 }
 
-// Una sola tarea de consultas al servidor: cada 3 s pregunta si alguien esta mirando esta camara por el servidor (si si,
+// Una sola tarea de consultas al servidor: cada 5 s pregunta si alguien esta mirando esta camara por el servidor (si si,
 // sube fotos aunque no haya movimiento) y cada 20 s le dice en que IP local esta y con que clave se ve.
 // Cierra la conexion tras cada consulta: una conexion TLS abierta ocupa ~40 KB y la memoria de la camara no da para mas.
 void pollTask(void *) {
@@ -471,7 +471,7 @@ void pollTask(void *) {
       if (code == 200) watched = h.getString() == "1";
       h.end();
       sc.stop();
-      if (n % 7 == 0) {
+      if (n % 4 == 0) {
         HTTPClient i;
         i.setReuse(false);
         i.begin(sc, String(SERVER_URL) + "/cam/info");
@@ -487,7 +487,7 @@ void pollTask(void *) {
         }
       }
     }
-    delay(3000);
+    delay(5000);
   }
 }
 
@@ -635,7 +635,7 @@ void setup() {
   lanBuf = (uint8_t *)ps_malloc(LAN_CAP);
   xTaskCreatePinnedToCore(lanTask, "lan", 8192, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(pollTask, "poll", 16384, nullptr, 1, nullptr, 0);
-  // ponytail: una conexion TLS sola sube ~65 KB/s (ventana TCP chica / latencia); 3 en paralelo triplican la subida
+  // ponytail: una conexion TLS sola sube ~65 KB/s (ventana TCP chica / latencia); 2 en paralelo la duplican sin agotar la RAM
   for (int i = 0; i < SEND_CONNS; i++) xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(uploadTask, "upload", 16384, nullptr, 1, nullptr, 0);
 }
