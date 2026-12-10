@@ -232,11 +232,11 @@ int head = 0;
 
 // ---- Envio sin esperar: la tarea de red manda lo acumulado apenas termina el envio anterior ----
 // Cada foto va como [largo u32][ms u32][jpeg]; si la red es lenta el lote crece solo, si es rapida va de a 1-2 fotos.
-const size_t BATCH_CAP = 160000;
+const size_t BATCH_CAP = 64000;  // ~6 fotos: lotes chicos = la cola se vacia y se controla de a poco
 struct Batch { uint8_t *buf; size_t len; int n; };
 Batch pending = {};
 const int SEND_CONNS = 3;  // conexiones de subida en paralelo
-const int QN = 10;  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
+const int QN = 8;  // tope de atraso: ~8 lotes (unos 3 s de video)  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
 Batch ready[QN];
 int readyN = 0;
 SemaphoreHandle_t mux;
@@ -245,6 +245,13 @@ uint32_t dropped = 0;
 void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
   if (len + 8 > BATCH_CAP) return;
   xSemaphoreTake(mux, portMAX_DELAY);
+  // Si la subida no alcanza, la cola crece: se manda 1 de cada 2 (o 1 de cada 4) fotos, parejo, en vez de congelar y saltar.
+  static uint32_t k = 0;
+  int keepEvery = readyN >= 6 ? 4 : readyN >= 3 ? 2 : 1;
+  if (k++ % keepEvery) {
+    xSemaphoreGive(mux);
+    return;
+  }
   if (pending.buf && pending.len + 8 + len > BATCH_CAP) {  // lote lleno: a la cola; solo si la cola tambien se llena se tira lo mas viejo
     if (readyN == QN) {
       free(ready[0].buf);

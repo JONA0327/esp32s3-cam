@@ -578,6 +578,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")  # nginx no debe juntar las fotos antes de mandarlas
             self.end_headers()
             with cam.cond:
                 seen = cam.frameno
