@@ -45,7 +45,7 @@ DIR = ROOT / "videos"  # videos/<id de camara>/
 ALERTS = ROOT / "alerts"
 DB = Path(os.environ.get("CAM_DB", ROOT / "cameras.db"))
 SEGMENT = int(os.environ.get("SEGMENT", 120))  # segundos maximos por video: un evento largo aparece por partes
-LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 1.5))  # retraso del video en vivo a cambio de que se vea parejo
+LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 3.0))  # retraso del video en vivo a cambio de que se vea parejo
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados por camara
 GAP = 6  # segundos sin fotos = termino el evento
 ONLINE = 15  # segundos desde su ultima peticion para decir que una camara esta en linea
@@ -294,9 +294,11 @@ class Cam:
         self.lock = threading.Lock()
         self.cond = threading.Condition()  # avisa a los espectadores de /live que llego una foto
         self.frameno = 0
-        self.recent = collections.deque(maxlen=64)  # (numero, ms, jpg) para /live
+        self.recent = collections.deque(maxlen=300)  # (numero, ms, jpg) para /live
         self.latest = None
         self.wanted = []
+        self.boot, self.nextseq, self.held = None, 0, {}  # lotes de /frames que llegaron antes que el anterior
+        self.seqlock = threading.Lock()
         self.seg = None  # [ruta, hora_ultima_foto, cantidad, ms_primera, ms_ultima, hora_inicio]
 
     def close_segment(self):
@@ -315,6 +317,28 @@ class Cam:
         threading.Thread(target=to_mp4, args=(path, fps)).start()
         for old in sorted(self.dir.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
             old.unlink(missing_ok=True)
+
+    def add_batch(self, boot, seq, frames):
+        """La camara sube por varias conexiones a la vez: los lotes pueden llegar desordenados; aqui se reordenan por seq."""
+        with self.seqlock:
+            if boot != self.boot:  # la camara se reinicio: numeracion nueva
+                self.boot, self.nextseq, self.held = boot, 0, {}
+            if seq >= self.nextseq:
+                self.held[seq] = (frames, time.time())
+            self.flush()
+
+    def flush(self):
+        """Entrega los lotes en orden; si falta uno por mas de 3 s (su envio fallo) sigue sin el. Llamar con seqlock."""
+        while self.held:
+            if self.nextseq in self.held:
+                frames = self.held.pop(self.nextseq)[0]
+                self.nextseq += 1
+                for jpg, ms in frames:
+                    self.add_frame(jpg, ms)
+            elif time.time() - min(t for _, t in self.held.values()) > 3 or len(self.held) > 6:
+                self.nextseq = min(self.held)
+            else:
+                break
 
     # ms = reloj de la camara, da los fps reales aunque las fotos lleguen en rafaga
     def add_frame(self, jpg, ms):
@@ -377,6 +401,8 @@ def watchdog():
         time.sleep(3)
         for cam in list(cams.values()):
             try:
+                with cam.seqlock:
+                    cam.flush()  # un lote que esperaba a otro perdido
                 with cam.lock:
                     if cam.seg and time.time() - cam.seg[1] > GAP:
                         cam.close_segment()
@@ -461,14 +487,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200)
         if url.path == "/frames" and 0 < size <= 2_000_000:  # lote: [largo u32][ms u32][jpeg]...
             body = self.rfile.read(size)
-            cam, off = get_cam(who), 0
+            cam, off, frames = get_cam(who), 0, []
             while off + 8 <= len(body):
                 n, ms = struct.unpack_from("<II", body, off)
                 jpg = body[off + 8:off + 8 + n]
                 if len(jpg) != n or not jpg.startswith(b"\xff\xd8"):
                     return self.reply(400)
-                cam.add_frame(jpg, ms)
+                frames.append((jpg, ms))
                 off += 8 + n
+            seq, boot = self.headers.get("X-Seq"), self.headers.get("X-Boot")
+            if seq and seq.isdigit() and boot:
+                cam.add_batch(boot, int(seq), frames)
+            else:  # camara con firmware viejo: sin numeracion
+                for jpg, ms in frames:
+                    cam.add_frame(jpg, ms)
             return self.reply(200)
         if url.path == "/upload" and NAME.fullmatch(name) and 0 < size <= 1 << 30:
             part = get_cam(who).dir / f"full-{name}.part"
@@ -554,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
                 while True:
                     with cam.cond:
                         cam.cond.wait_for(lambda: cam.frameno != seen, 15)
-                        todo = [f for f in cam.recent if f[0] > seen][-40:]
+                        todo = [f for f in cam.recent if f[0] > seen][-200:]
                     if not todo:
                         continue
                     seen = todo[-1][0]

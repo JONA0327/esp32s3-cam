@@ -235,16 +235,25 @@ int head = 0;
 const size_t BATCH_CAP = 160000;
 struct Batch { uint8_t *buf; size_t len; int n; };
 Batch pending = {};
+const int SEND_CONNS = 3;  // conexiones de subida en paralelo
+const int QN = 10;  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
+Batch ready[QN];
+int readyN = 0;
 SemaphoreHandle_t mux;
 uint32_t dropped = 0;
 
 void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
   if (len + 8 > BATCH_CAP) return;
   xSemaphoreTake(mux, portMAX_DELAY);
-  if (pending.buf && pending.len + 8 + len > BATCH_CAP) {  // la red no alcanza: se tira lo viejo
-    free(pending.buf);
+  if (pending.buf && pending.len + 8 + len > BATCH_CAP) {  // lote lleno: a la cola; solo si la cola tambien se llena se tira lo mas viejo
+    if (readyN == QN) {
+      free(ready[0].buf);
+      memmove(ready, ready + 1, sizeof(Batch) * (QN - 1));
+      readyN--;
+      dropped++;
+    }
+    ready[readyN++] = pending;
     pending = {};
-    dropped++;
   }
   if (!pending.buf) {
     pending.buf = (uint8_t *)ps_malloc(BATCH_CAP);
@@ -264,15 +273,17 @@ void enqueue(const uint8_t *jpg, size_t len, uint32_t ms) {
 uint32_t sendMs = 0, sendN = 0, sendFrames = 0;  // para el diagnostico
 
 // Peticion HTTP a mano: HTTPClient manda el cuerpo en trozos de 1.4 KB y por TLS eso va muy lento.
-int postBatch(WiFiClientSecure &sc, const Batch &b) {
+uint32_t bootId, nextSeq = 0;  // el servidor reordena los lotes por (bootId, seq) porque van por varias conexiones a la vez
+
+int postBatch(WiFiClientSecure &sc, const Batch &b, uint32_t seq) {
   String host = String(SERVER_URL).substring(8);  // quita "https://"
   if (!sc.connected()) {
     sc.stop();
     if (!sc.connect(host.c_str(), 443)) return -1;
     sc.setNoDelay(true);
   }
-  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
-            host.c_str(), camToken.c_str(), (unsigned)b.len);
+  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nX-Boot: %u\r\nX-Seq: %u\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
+            host.c_str(), camToken.c_str(), (unsigned)bootId, (unsigned)seq, (unsigned)b.len);
   if (sc.write(b.buf, b.len) != b.len) {
     sc.stop();
     return -2;
@@ -293,15 +304,24 @@ void sendTask(void *) {
   sc.setInsecure();
   for (;;) {
     xSemaphoreTake(mux, portMAX_DELAY);
-    Batch b = pending;
-    pending = {};
+    Batch b;
+    uint32_t seq = 0;
+    if (readyN) {  // primero los lotes llenos, del mas viejo al mas nuevo
+      b = ready[0];
+      memmove(ready, ready + 1, sizeof(Batch) * (QN - 1));
+      readyN--;
+    } else {
+      b = pending;
+      pending = {};
+    }
+    if (b.buf) seq = nextSeq++;
     xSemaphoreGive(mux);
     if (!b.buf) {
       delay(5);
       continue;
     }
     uint32_t t = millis();
-    int code = postBatch(sc, b);
+    int code = postBatch(sc, b, seq);
     free(b.buf);
     sendMs += millis() - t;
     sendN++;
@@ -439,8 +459,8 @@ void setup() {
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size = FRAMESIZE_QVGA;  // 320x240: fotos chicas = mas fotos por segundo en la red
-  cfg.jpeg_quality = 14;           // menor = mejor calidad
+  cfg.frame_size = FRAMESIZE_HVGA;  // 480x320
+  cfg.jpeg_quality = 12;           // menor = mejor calidad
   cfg.fb_count = 2;
   cfg.fb_location = CAMERA_FB_IN_PSRAM;
   cfg.grab_mode = CAMERA_GRAB_LATEST;
@@ -470,7 +490,9 @@ void setup() {
   if (camToken.isEmpty()) pairCamera();
   configTime(0, 0, "pool.ntp.org");
   mux = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
+  bootId = esp_random();
+  // ponytail: una conexion TLS sola sube ~65 KB/s (ventana TCP chica / latencia); 3 en paralelo triplican la subida
+  for (int i = 0; i < SEND_CONNS; i++) xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(uploadTask, "upload", 16384, nullptr, 1, nullptr, 0);
 }
 
