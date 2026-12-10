@@ -46,7 +46,8 @@ ALERTS = ROOT / "alerts"
 DB = Path(os.environ.get("CAM_DB", ROOT / "cameras.db"))
 SEGMENT = int(os.environ.get("SEGMENT", 120))  # segundos maximos por video: un evento largo aparece por partes
 LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.5))  # retraso minimo del video en vivo
-LIVE_MAX = float(os.environ.get("LIVE_MAX", 2.0))      # tope al que sube solo el retraso si la red se atrasa
+LIVE_MAX = float(os.environ.get("LIVE_MAX", 1.5))      # tope al que sube solo el retraso si la red se atrasa
+LIVE_MAXAGE = float(os.environ.get("LIVE_MAXAGE", 2.0))  # una foto con mas segundos desde que se tomo NO se muestra: lo mostrado siempre es reciente
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados por camara
 GAP = 6  # segundos sin fotos = termino el evento
 ONLINE = 15  # segundos desde su ultima peticion para decir que una camara esta en linea
@@ -295,7 +296,7 @@ class Cam:
         self.lock = threading.Lock()
         self.cond = threading.Condition()  # avisa a los espectadores de /live que llego una foto
         self.frameno = 0
-        self.recent = collections.deque(maxlen=300)  # (numero, ms, jpg) para /live
+        self.recent = collections.deque(maxlen=300)  # (numero, ms, jpg, hora de captura) para /live
         self.latest = None
         self.wanted = []
         self.boot, self.nextseq, self.held = None, 0, {}  # lotes de /frames que llegaron antes que el anterior
@@ -319,30 +320,30 @@ class Cam:
         for old in sorted(self.dir.iterdir(), key=lambda p: p.stat().st_mtime)[:-KEEP]:
             old.unlink(missing_ok=True)
 
-    def add_batch(self, boot, seq, frames):
+    def add_batch(self, boot, seq, frames, base=None):
         """La camara sube por varias conexiones a la vez: los lotes pueden llegar desordenados; aqui se reordenan por seq."""
         with self.seqlock:
             if boot != self.boot:  # la camara se reinicio: numeracion nueva
                 self.boot, self.nextseq, self.held = boot, 0, {}
             if seq >= self.nextseq:
-                self.held[seq] = (frames, time.time())
+                self.held[seq] = (frames, time.time(), base)
             self.flush()
 
     def flush(self):
         """Entrega los lotes en orden; si falta uno por mas de 3 s (su envio fallo) sigue sin el. Llamar con seqlock."""
         while self.held:
             if self.nextseq in self.held:
-                frames = self.held.pop(self.nextseq)[0]
+                frames, _, base = self.held.pop(self.nextseq)
                 self.nextseq += 1
                 for jpg, ms in frames:
-                    self.add_frame(jpg, ms)
-            elif time.time() - min(t for _, t in self.held.values()) > 3 or len(self.held) > 6:
+                    self.add_frame(jpg, ms, base + ms / 1000 if base else None)
+            elif time.time() - min(h[1] for h in self.held.values()) > 3 or len(self.held) > 6:
                 self.nextseq = min(self.held)
             else:
                 break
 
     # ms = reloj de la camara, da los fps reales aunque las fotos lleguen en rafaga
-    def add_frame(self, jpg, ms):
+    def add_frame(self, jpg, ms, cap=None):
         with self.lock:
             now = time.time()
             carry = False
@@ -361,7 +362,7 @@ class Cam:
         detect.submit(jpg, event)
         with self.cond:
             self.frameno += 1
-            self.recent.append((self.frameno, ms, jpg))
+            self.recent.append((self.frameno, ms, jpg, cap or time.time()))  # cap = hora (del servidor) en que la camara tomo la foto
             self.cond.notify_all()
 
 
@@ -496,12 +497,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400)
                 frames.append((jpg, ms))
                 off += 8 + n
-            seq, boot = self.headers.get("X-Seq"), self.headers.get("X-Boot")
+            seq, boot, xnow = self.headers.get("X-Seq"), self.headers.get("X-Boot"), self.headers.get("X-Now", "")
+            # hora del servidor en que el reloj de la camara marcaba 0: con ella cada foto tiene su hora real de captura
+            base = time.time() - int(xnow) / 1000 if xnow.isdigit() else None
             if seq and seq.isdigit() and boot:
-                cam.add_batch(boot, int(seq), frames)
+                cam.add_batch(boot, int(seq), frames, base)
             else:  # camara con firmware viejo: sin numeracion
                 for jpg, ms in frames:
-                    cam.add_frame(jpg, ms)
+                    cam.add_frame(jpg, ms, base + ms / 1000 if base else None)
             return self.reply(200)
         if url.path == "/upload" and NAME.fullmatch(name) and 0 < size <= 1 << 30:
             part = get_cam(who).dir / f"full-{name}.part"
@@ -583,8 +586,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             with cam.cond:
                 seen = cam.frameno
-            offset = None  # hora del servidor - hora de la camara; ordena las fotos a su ritmo real
-            skipped = 0  # fotos viejas seguidas que se saltaron; si son muchas, se vuelve a anclar el reloj
             delay = LIVE_DELAY  # margen de este espectador: sube si la red se atrasa y baja poco a poco al minimo
             try:
                 while True:
@@ -594,23 +595,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not todo:
                         continue
                     seen = todo[-1][0]
-                    for _, ms, jpg in todo:
+                    for _, ms, jpg, cap in todo:
                         now = time.time()
-                        due = offset + ms / 1000 if offset is not None else 0
-                        if offset is None or due > now + delay + 1:
-                            offset = now + delay - ms / 1000  # primera foto, corte largo o nuevo evento
-                            skipped = 0
-                        elif due < now - 0.5 and skipped < 45:  # foto vieja (la red se atoro y las solto juntas): se salta para alcanzar el vivo
-                            skipped += 1
+                        if now - cap > LIVE_MAXAGE:  # foto vieja: no se muestra, mejor saltar a lo reciente que mostrar el pasado
                             continue
-                        elif due < now - 0.1:  # atraso chico: se agranda el margen para que no se repita
+                        due = cap + delay  # cada foto sale a su ritmo real, "delay" despues de que se tomo
+                        if due < now - 0.1:  # llego tarde: se agranda el margen para que no se repita
                             delay = min(delay + now - due, LIVE_MAX)
-                            offset = now + delay - ms / 1000
-                            skipped = 0
                         else:
-                            skipped = 0
-                            delay = max(LIVE_DELAY, delay - 0.008)  # ~0.12 s menos por segundo mientras todo va bien
-                        time.sleep(max(0, offset + ms / 1000 - now))
+                            delay = max(LIVE_DELAY, delay - 0.008)
+                        time.sleep(max(0, cap + delay - now))
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
             except OSError:
                 return

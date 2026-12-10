@@ -236,7 +236,7 @@ const size_t BATCH_CAP = 64000;  // ~6 fotos: lotes chicos = la cola se vacia y 
 struct Batch { uint8_t *buf; size_t len; int n; };
 Batch pending = {};
 const int SEND_CONNS = 3;  // conexiones de subida en paralelo
-const int QN = 8;  // tope de atraso: ~8 lotes (unos 3 s de video)  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
+const int QN = 4;  // tope de atraso: ~4 lotes (poco mas de 1 s de video); lo mas viejo se tira  // lotes completos esperando turno (hasta ~1.6 MB de PSRAM): una red lenta atrasa el video en vez de perder fotos
 Batch ready[QN];
 int readyN = 0;
 SemaphoreHandle_t mux;
@@ -289,8 +289,8 @@ int postBatch(WiFiClientSecure &sc, const Batch &b, uint32_t seq) {
     if (!sc.connect(host.c_str(), 443)) return -1;
     sc.setNoDelay(true);
   }
-  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nX-Boot: %u\r\nX-Seq: %u\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
-            host.c_str(), camToken.c_str(), (unsigned)bootId, (unsigned)seq, (unsigned)b.len);
+  sc.printf("POST /frames HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nX-Boot: %u\r\nX-Seq: %u\r\nX-Now: %u\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
+            host.c_str(), camToken.c_str(), (unsigned)bootId, (unsigned)seq, (unsigned)millis(), (unsigned)b.len);
   if (sc.write(b.buf, b.len) != b.len) {
     sc.stop();
     return -2;
