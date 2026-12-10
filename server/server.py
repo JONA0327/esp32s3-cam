@@ -95,9 +95,13 @@ def ensure_admin():
     return None if admin_hash() else set_admin()
 
 
+SESSION_TTL = 8 * 3600  # la sesion de la app vale 8 horas
+
+
 def is_admin_session(token):
-    """Sesion iniciada con correo+codigo; es administrador la cuenta que envia los correos (SMTP_USER)."""
+    """Sesion iniciada con correo+codigo (vigente, 8 h); es administrador la cuenta que envia los correos (SMTP_USER)."""
     with dblock:
+        db.execute("DELETE FROM sessions WHERE created < ?", (time.time() - SESSION_TTL,))
         row = db.execute("SELECT email FROM sessions WHERE token_hash = ?", (hash_token(token),)).fetchone()
     return bool(row) and row[0] == os.environ.get("SMTP_USER", "").lower()
 
