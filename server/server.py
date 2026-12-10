@@ -69,6 +69,7 @@ db.commit()
 dblock = threading.Lock()
 tokens = {}  # hash del token -> id de camara (cache para no consultar la base en cada foto)
 names = {}   # id -> nombre
+lan = {}     # id -> (ip local, clave, hora): donde se ve la camara directo, si la app esta en su misma red
 heard = {}   # id -> hora de su ultima peticion
 saved = {}   # id -> ultima vez que se guardo last_seen en la base
 
@@ -135,6 +136,7 @@ def delete_camera(cid):
         del tokens[h]
     names.pop(cid, None)
     heard.pop(cid, None)
+    lan.pop(cid, None)
     with camlock:
         cam = cams.pop(cid, None)
     if cam:  # cierra el evento que estuviera abierto para no dejar un archivo a medias
@@ -475,12 +477,18 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/pair/start":  # la camara pide su codigo
             code = pair_start()
             return self.reply(200, code.encode()) if code else self.reply(503)
-        who = self.need("cam" if url.path in ("/frame", "/frames", "/upload") else "admin")
+        who = self.need("cam" if url.path in ("/frame", "/frames", "/upload", "/cam/info") else "admin")
         if not who:
             return
         size = int(self.headers.get("Content-Length") or 0)
         qs = parse_qs(url.query)
         name = qs.get("name", [""])[0]
+        if url.path == "/cam/info" and 0 < size <= 200:  # la camara avisa su IP local y su clave de video directo
+            info = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode("ascii", "ignore")).items()}
+            if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", info.get("ip", "")) and re.fullmatch(r"[0-9a-f]{16}", info.get("key", "")):
+                lan[who] = (info["ip"], info["key"], time.time())
+                return self.reply(200)
+            return self.reply(400)
         if url.path == "/frame" and 0 < size <= 1_000_000:
             jpg = self.rfile.read(size)
             if not jpg.startswith(b"\xff\xd8"):
@@ -488,7 +496,9 @@ class Handler(BaseHTTPRequestHandler):
             get_cam(who).add_frame(jpg, int(self.headers.get("X-Ms") or 0))
             return self.reply(200)
         if url.path == "/frames" and 0 < size <= 2_000_000:  # lote: [largo u32][ms u32][jpeg]...
+            t0 = time.time()
             body = self.rfile.read(size)
+            t1 = time.time()
             cam, off, frames = get_cam(who), 0, []
             while off + 8 <= len(body):
                 n, ms = struct.unpack_from("<II", body, off)
@@ -505,6 +515,8 @@ class Handler(BaseHTTPRequestHandler):
             else:  # camara con firmware viejo: sin numeracion
                 for jpg, ms in frames:
                     cam.add_frame(jpg, ms, base + ms / 1000 if base else None)
+            if t1 - t0 > 1 or time.time() - t1 > 0.3:  # diagnostico: cuanto tarda la red en traer el lote y cuanto el servidor en procesarlo
+                print(f"/frames cam {who}: {size // 1024} KB en {t1 - t0:.1f}s de red, {time.time() - t1:.2f}s de proceso", flush=True)
             return self.reply(200)
         if url.path == "/upload" and NAME.fullmatch(name) and 0 < size <= 1 << 30:
             part = get_cam(who).dir / f"full-{name}.part"
@@ -572,7 +584,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/cameras":
             now = time.time()
-            return self.json([{"id": i, "name": n, "last_seen": heard.get(i), "online": now - heard.get(i, 0) < ONLINE}
+            def direct(i):  # direccion de video directo en la red local, si la camara la aviso hace poco
+                ip, key, t = lan.get(i, (None, None, 0))
+                return f"http://{ip}:81/stream?key={key}" if ip and now - t < 90 else None
+            return self.json([{"id": i, "name": n, "last_seen": heard.get(i), "online": now - heard.get(i, 0) < ONLINE, "lan": direct(i)}
                               for i, n in sorted(names.items())])
         cid = self.cam_id(qs)
         if path == "/live" and cid:  # video en vivo: cada foto se empuja apenas llega

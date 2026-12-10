@@ -20,7 +20,7 @@ void forgetToken() {
   pr.end();
 }
 
-const uint32_t FRAME_MS = 66;       // objetivo 15 fotos por segundo (si la red no alcanza, va mas lento)
+const uint32_t FRAME_MS = 50;       // objetivo 20 fotos por segundo (si la red o la camara no alcanzan, va mas lento)
 const uint32_t HANG_MS = 20000;     // sigue enviando tantos ms despues del ultimo movimiento
 const int UPLOAD_EVERY = 1;         // al servidor sube 1 de cada N fotos (la SD guarda todas); con QVGA caben todas en la red
 const int PRE = 10;                 // fotos guardadas ANTES del movimiento (10 = 2 s)
@@ -362,6 +362,91 @@ void flushRing() {
 uint32_t lastMotion = 0;
 bool active = false;
 
+// ---- Video directo en la red local (puerto 81): la app lo usa si esta en el mismo WiFi; sin internet de por medio ----
+// ponytail: sirve a un espectador a la vez y por HTTP plano (red local); la clave por arranque evita que cualquiera en la red lo vea
+WiFiServer lanServer(81);
+String viewKey;
+const size_t LAN_CAP = 80000;
+uint8_t *lanBuf = nullptr;
+size_t lanLen = 0;
+uint32_t lanSeq = 0;
+volatile bool lanWatching = false;
+SemaphoreHandle_t lanMux;
+
+void lanPublish(const camera_fb_t *fb) {  // la llama loop() con cada foto; solo copia si alguien esta mirando
+  if (!lanWatching || fb->len > LAN_CAP) return;
+  xSemaphoreTake(lanMux, portMAX_DELAY);
+  memcpy(lanBuf, fb->buf, fb->len);
+  lanLen = fb->len;
+  lanSeq++;
+  xSemaphoreGive(lanMux);
+}
+
+void lanTask(void *) {
+  uint8_t *out = (uint8_t *)ps_malloc(LAN_CAP + 128);  // cabecera + foto + cierre en un solo envio
+  lanServer.begin();
+  for (;;) {
+    WiFiClient c = lanServer.accept();
+    if (!c) {
+      delay(50);
+      continue;
+    }
+    c.setNoDelay(true);
+    c.setTimeout(3);
+    String req;
+    for (uint32_t t = millis(); millis() - t < 2000 && c.connected() && !req.endsWith("\r\n\r\n") && req.length() < 400;) {
+      while (c.available() && !req.endsWith("\r\n\r\n")) req += (char)c.read();
+      delay(5);
+    }
+    if (!req.startsWith("GET /stream") || req.indexOf("key=" + viewKey) < 0) {
+      c.print("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      c.stop();
+      continue;
+    }
+    c.print("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    lanWatching = true;
+    uint32_t seen = lanSeq, lastFrame = millis();
+    while (c.connected() && millis() - lastFrame < 10000) {
+      size_t n = 0, h = 0;
+      xSemaphoreTake(lanMux, portMAX_DELAY);
+      if (lanSeq != seen) {  // siempre la foto mas reciente: si el telefono va lento se saltan fotos, no se acumula atraso
+        h = snprintf((char *)out, 128, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)lanLen);
+        memcpy(out + h, lanBuf, lanLen);
+        n = lanLen;
+        seen = lanSeq;
+      }
+      xSemaphoreGive(lanMux);
+      if (!n) {
+        delay(2);
+        continue;
+      }
+      lastFrame = millis();
+      memcpy(out + h + n, "\r\n", 2);
+      if (c.write(out, h + n + 2) != h + n + 2) break;
+    }
+    lanWatching = false;
+    c.stop();
+  }
+}
+
+// Cada 20 s le dice al servidor en que IP local esta y con que clave se ve; asi la app sabe donde buscarla.
+void infoTask(void *) {
+  WiFiClientSecure sc;
+  sc.setInsecure();
+  delay(3000);
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      HTTPClient h;
+      h.begin(sc, String(SERVER_URL) + "/cam/info");
+      h.addHeader("X-Token", camToken);
+      h.addHeader("Content-Type", "text/plain");
+      h.POST("ip=" + WiFi.localIP().toString() + "&key=" + viewKey);
+      h.end();
+    }
+    delay(20000);
+  }
+}
+
 // ---- Consola por el monitor serial (115200): help, status, code, reset ----
 bool pairing = false;      // true mientras espera que la app reclame el codigo
 bool wantNewCode = false;  // "code" pide otro codigo sin esperar a que venza el actual
@@ -391,6 +476,7 @@ void handleSerial() {
     } else if (line == "status") {
       Serial.printf("WiFi: %s | Servidor: %s | Emparejada: %s\n", WiFi.status() == WL_CONNECTED ? "conectado" : "sin conexion",
                     SERVER_URL, camToken.isEmpty() ? "no (esperando codigo)" : "si");
+      Serial.printf("Video local: http://%s:81/stream?key=%s\n", WiFi.localIP().toString().c_str(), viewKey.c_str());
     } else if (line.length()) {
       Serial.println("Comandos: status | code (codigo nuevo, solo sin emparejar) | reset (borra el emparejamiento y reinicia)");
     }
@@ -498,6 +584,13 @@ void setup() {
   configTime(0, 0, "pool.ntp.org");
   mux = xSemaphoreCreateMutex();
   bootId = esp_random();
+  char k[17];
+  snprintf(k, sizeof k, "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+  viewKey = k;
+  lanMux = xSemaphoreCreateMutex();
+  lanBuf = (uint8_t *)ps_malloc(LAN_CAP);
+  xTaskCreatePinnedToCore(lanTask, "lan", 8192, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(infoTask, "info", 16384, nullptr, 1, nullptr, 0);
   // ponytail: una conexion TLS sola sube ~65 KB/s (ventana TCP chica / latencia); 3 en paralelo triplican la subida
   for (int i = 0; i < SEND_CONNS; i++) xTaskCreatePinnedToCore(sendTask, "send", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(uploadTask, "upload", 16384, nullptr, 1, nullptr, 0);
@@ -518,6 +611,7 @@ void loop() {
     return;
   }
 
+  lanPublish(fb);
   record(fb, start);
   float pct = motionPercent(fb);
   if (pct > MOTION_PCT) lastMotion = start;
