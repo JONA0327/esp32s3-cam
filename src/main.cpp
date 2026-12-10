@@ -22,7 +22,7 @@ void forgetToken() {
 
 const uint32_t FRAME_MS = 66;       // objetivo 15 fotos por segundo (si la red no alcanza, va mas lento)
 const uint32_t HANG_MS = 20000;     // sigue enviando tantos ms despues del ultimo movimiento
-const int UPLOAD_EVERY = 2;         // al servidor sube 1 de cada N fotos (la SD guarda todas); la red da ~60 KB/s
+const int UPLOAD_EVERY = 1;         // al servidor sube 1 de cada N fotos (la SD guarda todas); con QVGA caben todas en la red
 const int PRE = 10;                 // fotos guardadas ANTES del movimiento (10 = 2 s)
 const int PIXEL_TH = 40;            // cuanto debe cambiar un pixel para contar
 const float MOTION_PCT = 2.0;       // % de pixeles cambiados que cuenta como movimiento
@@ -439,8 +439,8 @@ void setup() {
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size = FRAMESIZE_HVGA;  // 480x320
-  cfg.jpeg_quality = 12;           // menor = mejor calidad
+  cfg.frame_size = FRAMESIZE_QVGA;  // 320x240: fotos chicas = mas fotos por segundo en la red
+  cfg.jpeg_quality = 14;           // menor = mejor calidad
   cfg.fb_count = 2;
   cfg.fb_location = CAMERA_FB_IN_PSRAM;
   cfg.grab_mode = CAMERA_GRAB_LATEST;

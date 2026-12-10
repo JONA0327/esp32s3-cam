@@ -45,7 +45,7 @@ DIR = ROOT / "videos"  # videos/<id de camara>/
 ALERTS = ROOT / "alerts"
 DB = Path(os.environ.get("CAM_DB", ROOT / "cameras.db"))
 SEGMENT = int(os.environ.get("SEGMENT", 120))  # segundos maximos por video: un evento largo aparece por partes
-LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 0.4))  # retraso del video en vivo a cambio de que se vea parejo
+LIVE_DELAY = float(os.environ.get("LIVE_DELAY", 1.5))  # retraso del video en vivo a cambio de que se vea parejo
 KEEP = int(os.environ.get("KEEP", 288))        # videos guardados por camara
 GAP = 6  # segundos sin fotos = termino el evento
 ONLINE = 15  # segundos desde su ultima peticion para decir que una camara esta en linea
