@@ -1,4 +1,4 @@
-"""Recibe fotos de varias camaras, guarda videos y los entrega a la pagina/app.
+"""Recibe fotos de varias camaras, guarda videos y los entrega a la app.
 
 Uso:  python3 server.py   (ffmpeg instalado para generar mp4). No lleva variables de token.
       python3 server.py --reset-admin   genera otro token de administrador (el anterior deja de servir)
@@ -7,9 +7,8 @@ La app entra con correo + contrasena + codigo por correo (/auth/*); la cuenta de
 y su token de sesion sirve igual que el de administrador.
 
 Todos los tokens viven en cameras.db, solo como hash (cabecera X-Token o ?token=):
-  administrador  = se genera en el primer arranque y se imprime UNA vez en el log; ve la pagina,
-                   los videos, y crea/borra camaras
-  camara         = uno por camara, se genera en la pagina
+  administrador  = se genera en el primer arranque y se imprime UNA vez en el log; ve los videos, y crea/borra camaras
+  camara         = uno por camara, se entrega al emparejarla con la app
 
 Camara (token de camara):
 POST /frame, /frames  envia una foto o un lote  |  GET /want, POST /upload?name=  grabacion completa pedida
@@ -19,7 +18,6 @@ POST /pair/start   la camara pide un codigo  |  GET /pair/poll?code=  recibe su 
 POST /pair/claim?code=X&name=Y   (administrador) reclama el codigo, crea la camara
 
 Administrador:
-GET  /                         pagina web
 GET  /cameras                  lista de camaras (JSON)
 POST /cameras/create?name=X    crea una camara y devuelve su token (solo se ve esta vez)
 POST /cameras/delete?id=N      borra la camara (su token deja de servir; los videos quedan)
@@ -519,8 +517,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         path, qs = url.path, parse_qs(url.query)
-        if path == "/":  # la pagina no lleva datos; los pide con el token
-            return self.reply(200, (ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
         if path == "/pair/poll":  # la camara pregunta si ya la reclamaron
             code, body = pair_poll(qs.get("code", [""])[0])
             return self.reply(code, body)
@@ -568,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if path == "/live.jpg" and cid and get_cam(cid).latest:
             return self.reply(200, get_cam(cid).latest, "image/jpeg")
-        if path == "/status":  # la pagina avisa que camaras estan grabando un evento
+        if path == "/status":  # la app avisa que camaras estan grabando un evento
             rec = []
             for cam in list(cams.values()):
                 with cam.lock:

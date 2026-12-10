@@ -13,6 +13,13 @@
 
 String camToken;  // se guarda en la memoria NVS al emparejar con la app
 
+void forgetToken() {
+  Preferences pr;
+  pr.begin("cam", false);
+  pr.remove("token");
+  pr.end();
+}
+
 const uint32_t FRAME_MS = 66;       // objetivo 15 fotos por segundo (si la red no alcanza, va mas lento)
 const uint32_t HANG_MS = 20000;     // sigue enviando tantos ms despues del ultimo movimiento
 const int UPLOAD_EVERY = 2;         // al servidor sube 1 de cada N fotos (la SD guarda todas); la red da ~60 KB/s
@@ -144,10 +151,7 @@ void uploadTask(void *) {
     h.addHeader("X-Token", camToken);
     int wc = h.GET();
     if (wc == 401) {  // la borraron en la app: vuelve a pedir emparejamiento
-      Preferences pr;
-      pr.begin("cam", false);
-      pr.remove("token");
-      pr.end();
+      forgetToken();
       ESP.restart();
     }
     String want = wc == 200 ? h.getString() : "";  // "AAAAMMDD-HHMMSS_<segundos>"
@@ -331,12 +335,50 @@ void flushRing() {
 uint32_t lastMotion = 0;
 bool active = false;
 
+// ---- Consola por el monitor serial (115200): help, status, code, reset ----
+bool pairing = false;      // true mientras espera que la app reclame el codigo
+bool wantNewCode = false;  // "code" pide otro codigo sin esperar a que venza el actual
+
+void handleSerial() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') {
+      if (line.length() < 40) line += c;
+      continue;
+    }
+    line.trim();
+    line.toLowerCase();
+    if (line == "reset") {
+      forgetToken();
+      Serial.println("Codigo borrado. Reiniciando: mostrara un codigo nuevo...");
+      delay(300);
+      ESP.restart();
+    } else if (line == "code") {
+      if (pairing) {
+        wantNewCode = true;
+        Serial.println("Pidiendo un codigo nuevo...");
+      } else {
+        Serial.println("Esta camara ya esta emparejada. Escribe 'reset' para soltarla y sacar un codigo nuevo.");
+      }
+    } else if (line == "status") {
+      Serial.printf("WiFi: %s | Servidor: %s | Emparejada: %s\n", WiFi.status() == WL_CONNECTED ? "conectado" : "sin conexion",
+                    SERVER_URL, camToken.isEmpty() ? "no (esperando codigo)" : "si");
+    } else if (line.length()) {
+      Serial.println("Comandos: status | code (codigo nuevo, solo sin emparejar) | reset (borra el emparejamiento y reinicia)");
+    }
+    line = "";
+  }
+}
+
 // Sin token guardado: pide un codigo al servidor, lo muestra por serial y espera a que la app lo reclame.
 void pairCamera() {
   WiFiClientSecure sc;
   sc.setInsecure();
   while (WiFi.status() != WL_CONNECTED) delay(500);
+  pairing = true;
   for (;;) {
+    wantNewCode = false;
     HTTPClient h;
     h.begin(sc, String(SERVER_URL) + "/pair/start");
     String code = h.POST("") == 200 ? h.getString() : "";
@@ -346,8 +388,13 @@ void pairCamera() {
       continue;
     }
     Serial.printf("\n=== CODIGO DE EMPAREJAMIENTO: %s  (escribelo en la app, vale 10 min) ===\n", code.c_str());
-    for (int i = 0; i < 200; i++) {
-      delay(3000);
+    Serial.println("(comandos: code = otro codigo, status, reset)");
+    for (int i = 0; i < 200 && !wantNewCode; i++) {
+      for (int j = 0; j < 30 && !wantNewCode; j++) {  // 3 s, atendiendo la consola
+        delay(100);
+        handleSerial();
+      }
+      if (wantNewCode) break;
       HTTPClient p;
       p.begin(sc, String(SERVER_URL) + "/pair/poll?code=" + code);
       int r = p.GET();
@@ -360,6 +407,7 @@ void pairCamera() {
         pr.putString("token", camToken);
         pr.end();
         Serial.println("Camara emparejada");
+        pairing = false;
         return;
       }
       if (r == 404) break;  // vencio: pide otro codigo
@@ -427,6 +475,7 @@ void setup() {
 }
 
 void loop() {
+  handleSerial();
   if (WiFi.status() != WL_CONNECTED) {
     Serial.printf("Conectando a '%s'...\n", WIFI_SSID);
     delay(1000);
