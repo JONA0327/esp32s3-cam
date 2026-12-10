@@ -466,8 +466,8 @@ void setup() {
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size = FRAMESIZE_HVGA;  // 480x320
-  cfg.jpeg_quality = 12;           // menor = mejor calidad
+  cfg.frame_size = FRAMESIZE_QVGA;  // 320x240: mucho menos que subir
+  cfg.jpeg_quality = 16;           // menor = mejor calidad
   cfg.fb_count = 2;
   cfg.fb_location = CAMERA_FB_IN_PSRAM;
   cfg.grab_mode = CAMERA_GRAB_LATEST;
